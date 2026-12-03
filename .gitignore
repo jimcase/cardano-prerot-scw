@@ -1,0 +1,18 @@
+# Aiken build artifacts
+onchain/build/
+
+# Node / TypeScript
+offchain/node_modules/
+offchain/dist/
+
+# Environment & local state
+.env
+offchain/.env
+wallet-config.json
+offchain/wallet-config.json
+wallet-pq-config.json
+offchain/wallet-pq-config.json
+
+# Logs & OS files
+*.log
+.DS_Store

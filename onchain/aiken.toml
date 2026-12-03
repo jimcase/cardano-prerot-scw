@@ -1,0 +1,16 @@
+name = "cardano-prerot/scw"
+version = "0.1.0"
+compiler = "v1.1.23"
+plutus = "v3"
+license = "Apache-2.0"
+description = "Cardano Smart Contract Wallet with hash-committed key pre-rotation"
+
+[repository]
+user = "cardano-prerot"
+project = "cardano-prerot-scw"
+platform = "github"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "v3.1.0"
+source = "github"
