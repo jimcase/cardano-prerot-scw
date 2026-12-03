@@ -1,6 +1,7 @@
 use aiken/builtin
 use aiken/collection/pairs
 use aiken/crypto.{ScriptHash, VerificationKeyHash, blake2b_256}
+use aiken/interval
 use aiken/primitive/bytearray
 use cardano/address.{
   Address, Credential, Script, from_script, from_verification_key,
@@ -497,4 +498,97 @@ test pq_close_and_migrate_succeed() {
     )
 
   close_ok && mig_ok
+}
+
+fn setup_signed_spend_tx() -> (Transaction, ByteArray, ByteArray) {
+  let salt0 = derive_tx_salt(test_policy_id, 0)
+  let salt1 = derive_tx_salt(test_policy_id, 1)
+  let (_, pk_root_1) =
+    test_sign_digest(salt1, "seed_1", blake2b_256("dummy"))
+  let d1 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
+
+  let draft_tx =
+    Transaction {
+      ..placeholder,
+      inputs: [
+        Input {
+          output_reference: state_ref(),
+          output: Output {
+            address: wallet_address(),
+            value: assets.merge(
+              assets.from_lovelace(2_000_000),
+              assets.from_asset(test_policy_id, state_token_name, 1),
+            ),
+            datum: NoDatum,
+            reference_script: None,
+          },
+        },
+        mk_vault_input(1, 5_000_000),
+      ],
+      outputs: [mk_state_output(wallet_address(), d1)],
+      fee: 350_000,
+      withdrawals: [Pair(Script(own_script_hash), 0)],
+    }
+
+  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, draft_tx)
+  let (sig_0, pk_root_0) = test_sign_digest(salt0, "seed_0", msg_hash)
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
+  let signed_tx =
+    Transaction {
+      ..draft_tx,
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
+    }
+  (signed_tx, sig_0, pk_root_1)
+}
+
+test pq_spend_fails_when_validity_range_modified_after_signing() fail {
+  let (signed_tx, sig_0, pk_root_1) = setup_signed_spend_tx()
+  let tampered_tx =
+    Transaction {
+      ..signed_tx,
+      validity_range: interval.between(1_000_000, 2_000_000),
+    }
+  wallet_pq.withdraw(
+    test_policy_id,
+    PqSpendAndRotate { wots_signature: sig_0, new_next_pk_root: pk_root_1 },
+    Script(own_script_hash),
+    tampered_tx,
+  )
+}
+
+test pq_spend_fails_when_withdrawal_modified_after_signing() fail {
+  let (signed_tx, sig_0, pk_root_1) = setup_signed_spend_tx()
+  let tampered_tx =
+    Transaction {
+      ..signed_tx,
+      withdrawals: [Pair(Script(own_script_hash), 500_000)],
+    }
+  wallet_pq.withdraw(
+    test_policy_id,
+    PqSpendAndRotate { wots_signature: sig_0, new_next_pk_root: pk_root_1 },
+    Script(own_script_hash),
+    tampered_tx,
+  )
+}
+
+test pq_spend_fails_when_certificate_added_after_signing() fail {
+  let (signed_tx, sig_0, pk_root_1) = setup_signed_spend_tx()
+  let tampered_tx =
+    Transaction {
+      ..signed_tx,
+      certificates: [
+        UnregisterCredential {
+          credential: Script(own_script_hash),
+          refund: Never,
+        },
+      ],
+    }
+  wallet_pq.withdraw(
+    test_policy_id,
+    PqSpendAndRotate { wots_signature: sig_0, new_next_pk_root: pk_root_1 },
+    Script(own_script_hash),
+    tampered_tx,
+  )
 }

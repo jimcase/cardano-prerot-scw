@@ -231,33 +231,70 @@ describe("Phase 4 Post-Quantum WOTS+ SDK & Scalus Verification", () => {
       fundingWallet,
     });
 
-    const pqSpendRes = await pqWallet.spendAndRotate([
+    const pqSpendRes = await pqWallet.spendAndRotate(
+      [
+        {
+          address: fundingAddr,
+          assets: [{ unit: "lovelace", quantity: "4000000" }],
+        },
+      ],
       {
-        address: fundingAddr,
-        assets: [{ unit: "lovelace", quantity: "4000000" }],
-      },
-    ]);
+        invalidBefore: 100_000,
+        invalidHereafter: 200_000,
+      }
+    );
     expect(pqSpendRes.signedTx).toBeTruthy();
 
-    // Verify zero Ed25519 requiredSigners for the SCW itself & verify Scalus real budget
+    // Verify zero Ed25519 requiredSigners for the SCW itself, tight fee, and tight ExUnits
     const parsedPqTx = Serialization.Transaction.fromCbor(
       pqSpendRes.signedTx! as Serialization.TxCBOR
     );
     expect(parsedPqTx.body().requiredSigners()?.size() ?? 0).toBe(0);
+    expect(Number(parsedPqTx.body().fee())).toBeLessThan(700_000);
+
+    const txRedeemers = parsedPqTx.witnessSet().redeemers()?.values() ?? [];
+    for (const r of txRedeemers) {
+      const tag = Number(r.tag());
+      const mem = Number(r.exUnits().mem());
+      if (tag === 0) {
+        expect(mem).toBeLessThan(150_000);
+      } else if (tag === 3) {
+        expect(mem).toBeLessThan(4_500_000);
+      }
+    }
 
     const localEval = createLocalEvaluator(provider, "preprod");
     const evalRes = await localEval.evaluateTx(pqSpendRes.unsignedTx);
     const rewardEval = evalRes.find((a) => a.tag === "REWARD");
     expect(rewardEval).toBeDefined();
-    expect(rewardEval!.budget.mem).toBeLessThan(8_000_000);
-    expect(rewardEval!.budget.steps).toBeLessThan(3_000_000_000);
+    expect(rewardEval!.budget.mem).toBeLessThan(4_000_000);
+    expect(rewardEval!.budget.steps).toBeLessThan(1_500_000_000);
 
-    // Tampering with 1 lovelace of an output in the serialized tx invalidates computeTxSigHashFromCbor
+    // Deterministic digest check (with network matching validity_range slots)
     const txHashCheck = computeTxSigHashFromCbor(
       pqConfig.nftPolicyId,
       0,
-      pqSpendRes.unsignedTx
+      pqSpendRes.unsignedTx,
+      "preprod"
     );
     expect(txHashCheck).toHaveLength(64);
+
+    // 3. Evaluate hardened PQ Close (burning Thread NFT + validity_range + tight ExUnits) via Scalus
+    const pqCloseRes = await pqWallet.closeWallet(
+      fundingAddr,
+      v1Config.threadNftScriptCbor,
+      {
+        invalidBefore: 100_000,
+        invalidHereafter: 200_000,
+      }
+    );
+    expect(pqCloseRes.signedTx).toBeTruthy();
+    const parsedCloseTx = Serialization.Transaction.fromCbor(
+      pqCloseRes.signedTx! as Serialization.TxCBOR
+    );
+    expect(Number(parsedCloseTx.body().fee())).toBeLessThan(750_000);
+    const closeEval = await localEval.evaluateTx(pqCloseRes.unsignedTx);
+    expect(closeEval.find((a) => a.tag === "REWARD")).toBeDefined();
+    expect(closeEval.find((a) => a.tag === "MINT")).toBeDefined();
   });
 });

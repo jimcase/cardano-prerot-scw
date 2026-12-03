@@ -1,11 +1,13 @@
 import { blake2b } from "@noble/hashes/blake2b";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 import {
+  SLOT_CONFIG_NETWORK,
   deserializeDatum,
   mConStr0,
   mConStr1,
   mConStr2,
   type Data,
+  type Network,
 } from "@meshsdk/core";
 import { Cardano, Serialization } from "@meshsdk/core-cst";
 import * as bip39 from "bip39";
@@ -256,23 +258,111 @@ export class WotsKeyManager {
   }
 }
 
+function encodeCredential(cred: Cardano.Credential): Uint8Array {
+  const typeByte = cred.type === Cardano.CredentialType.KeyHash ? 0 : 1;
+  return concatBytes(Uint8Array.of(typeByte), hexToBytes(cred.hash));
+}
+
+function encodeDRep(drep: Cardano.DelegateRepresentative): Uint8Array {
+  if ("hash" in drep && "type" in drep) {
+    return concatBytes(Uint8Array.of(0), encodeCredential(drep));
+  }
+  if (drep.__typename === "AlwaysAbstain") {
+    return Uint8Array.of(1);
+  }
+  if (drep.__typename === "AlwaysNoConfidence") {
+    return Uint8Array.of(2);
+  }
+  throw new Error(`Unsupported DRep shape in WOTS+ tx hash: ${JSON.stringify(drep)}`);
+}
+
+function encodePoolDelegate(poolId: Cardano.PoolId): Uint8Array {
+  return concatBytes(
+    Uint8Array.of(0),
+    hexToBytes(Cardano.PoolId.toKeyHash(poolId).toString())
+  );
+}
+
+function encodeCertificate(cert: Serialization.Certificate): Uint8Array {
+  const core = cert.toCore();
+  switch (core.__typename) {
+    case Cardano.CertificateType.StakeRegistration:
+    case Cardano.CertificateType.Registration:
+      return concatBytes(
+        Uint8Array.of(0),
+        encodeCredential(core.stakeCredential)
+      );
+    case Cardano.CertificateType.StakeDeregistration:
+    case Cardano.CertificateType.Unregistration:
+      return concatBytes(
+        Uint8Array.of(1),
+        encodeCredential(core.stakeCredential)
+      );
+    case Cardano.CertificateType.StakeDelegation:
+      return concatBytes(
+        Uint8Array.of(2),
+        encodeCredential(core.stakeCredential),
+        encodePoolDelegate(core.poolId)
+      );
+    case Cardano.CertificateType.VoteDelegation:
+      return concatBytes(
+        Uint8Array.of(2),
+        encodeCredential(core.stakeCredential),
+        Uint8Array.of(1),
+        encodeDRep(core.dRep)
+      );
+    case Cardano.CertificateType.StakeVoteDelegation:
+      return concatBytes(
+        Uint8Array.of(2),
+        encodeCredential(core.stakeCredential),
+        Uint8Array.of(2),
+        hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString()),
+        encodeDRep(core.dRep)
+      );
+    case Cardano.CertificateType.StakeRegistrationDelegation:
+      return concatBytes(
+        Uint8Array.of(3),
+        encodeCredential(core.stakeCredential),
+        encodePoolDelegate(core.poolId),
+        uint64BE(BigInt(core.deposit))
+      );
+    case Cardano.CertificateType.VoteRegistrationDelegation:
+      return concatBytes(
+        Uint8Array.of(3),
+        encodeCredential(core.stakeCredential),
+        Uint8Array.of(1),
+        encodeDRep(core.dRep),
+        uint64BE(BigInt(core.deposit))
+      );
+    case Cardano.CertificateType.StakeVoteRegistrationDelegation:
+      return concatBytes(
+        Uint8Array.of(3),
+        encodeCredential(core.stakeCredential),
+        Uint8Array.of(2),
+        hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString()),
+        encodeDRep(core.dRep),
+        uint64BE(BigInt(core.deposit))
+      );
+    default:
+      throw new Error(
+        `Unsupported certificate type in WOTS+ computeTxSigHashFromCbor: ${core.__typename}`
+      );
+  }
+}
+
 function encodeOutputCredentials(addr: Cardano.Address): Uint8Array {
   const props = addr.getProps();
   const pay = props.paymentPart;
   if (!pay) {
     throw new Error("Bootstrap/Byron addresses are not supported by WOTS+ tx hash");
   }
-  const payTypeByte =
-    pay.type === Cardano.CredentialType.KeyHash ? 0 : 1;
-  const payBytes = concatBytes(Uint8Array.of(payTypeByte), hexToBytes(pay.hash));
+  const payBytes = encodeCredential(pay);
 
   let stakeBytes: Uint8Array;
   if (props.delegationPart) {
-    const stakeTypeByte =
-      props.delegationPart.type === Cardano.CredentialType.KeyHash ? 0 : 1;
     stakeBytes = concatBytes(
-      Uint8Array.of(1, stakeTypeByte),
-      hexToBytes(props.delegationPart.hash)
+      Uint8Array.of(1),
+      encodeCredential(props.delegationPart)
     );
   } else if (props.pointer) {
     stakeBytes = Uint8Array.of(2);
@@ -306,7 +396,8 @@ function encodeOutputDatum(out: Serialization.TransactionOutput): Uint8Array {
 export function computeTxSigHashFromCbor(
   nftPolicyIdHex: string,
   nonce: number,
-  txCborHex: string
+  txCborHex: string,
+  network: Network = "preprod"
 ): string {
   const policyBytes = assertHexBytes(nftPolicyIdHex, 28, "nftPolicyId");
   const tx = Serialization.Transaction.fromCbor(
@@ -397,6 +488,65 @@ export function computeTxSigHashFromCbor(
         ),
         { dkLen: 32 }
       );
+    }
+  }
+
+  // Validity range: slot bounds converted to POSIX ms matching Plutus V3 ValidityRange
+  const slotConfig = SLOT_CONFIG_NETWORK[network];
+  const slotToPosixMs = (slot: bigint): bigint =>
+    BigInt(slotConfig.zeroTime) +
+    (slot - BigInt(slotConfig.zeroSlot)) * BigInt(slotConfig.slotLength);
+
+  const validityStart = body.validityStartInterval();
+  const loBytes =
+    validityStart === undefined
+      ? Uint8Array.of(0)
+      : concatBytes(
+          Uint8Array.of(1),
+          uint64BE(slotToPosixMs(BigInt(validityStart)))
+        );
+
+  const ttl = body.ttl();
+  const hiBytes =
+    ttl === undefined
+      ? Uint8Array.of(0)
+      : concatBytes(Uint8Array.of(1), uint64BE(slotToPosixMs(BigInt(ttl))));
+
+  h = blake2b(concatBytes(h, loBytes, hiBytes), { dkLen: 32 });
+
+  // Withdrawals sorted in Plutus V3 Ord Credential order: Script before VerificationKey, then hash
+  const withdrawals = body.withdrawals();
+  if (withdrawals && withdrawals.size > 0) {
+    const entries: Array<{ cred: Cardano.Credential; coin: bigint }> = [];
+    for (const [account, coin] of withdrawals.entries()) {
+      const cred = Cardano.Address.fromBech32(String(account))
+        .asReward()
+        ?.getPaymentCredential();
+      if (!cred) {
+        throw new Error(`Invalid reward account in withdrawals: ${String(account)}`);
+      }
+      entries.push({ cred, coin: BigInt(coin) });
+    }
+    entries.sort((a, b) => {
+      const aRank = a.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
+      const bRank = b.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
+      if (aRank !== bRank) return aRank - bRank;
+      return compareLexBytes(a.cred.hash, b.cred.hash);
+    });
+    for (const item of entries) {
+      h = blake2b(
+        concatBytes(h, encodeCredential(item.cred), uint64BE(item.coin)),
+        { dkLen: 32 }
+      );
+    }
+  }
+
+  // Certificates in exact tx body order
+  const certs = body.certs();
+  if (certs && certs.size() > 0) {
+    for (const cert of certs.values()) {
+      const certBytes = encodeCertificate(cert);
+      h = blake2b(concatBytes(h, certBytes), { dkLen: 32 });
     }
   }
 

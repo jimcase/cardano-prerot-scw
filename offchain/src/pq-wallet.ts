@@ -35,11 +35,12 @@ import type {
   TxBuildResult,
 } from "./types.js";
 
-const DEFAULT_PQ_SPEND_BUDGET: Budget = { mem: 600_000, steps: 200_000_000 };
+const DEFAULT_PQ_SPEND_BUDGET: Budget = { mem: 65_000, steps: 25_000_000 };
 const DEFAULT_PQ_WITHDRAW_BUDGET: Budget = {
-  mem: 7_500_000,
-  steps: 2_500_000_000,
+  mem: 3_300_000,
+  steps: 1_150_000_000,
 };
+const DEFAULT_PQ_MINT_BUDGET: Budget = { mem: 180_000, steps: 65_000_000 };
 const DEFAULT_PQ_REF_SCRIPT_LOVELACE = "35000000";
 
 const REDEEMER_TAG_NAMES: Record<number, Action["tag"]> = {
@@ -49,22 +50,43 @@ const REDEEMER_TAG_NAMES: Record<number, Action["tag"]> = {
   3: "REWARD",
 };
 
-const NOOP_EVALUATOR: IEvaluator = {
-  evaluateTx: async (txHex: string) => {
-    const parsed = Serialization.Transaction.fromCbor(
-      txHex as Serialization.TxCBOR
-    );
-    const redeemers = parsed.witnessSet().redeemers()?.values() ?? [];
-    return redeemers.map((r) => ({
-      index: Number(r.index()),
-      tag: REDEEMER_TAG_NAMES[Number(r.tag())] ?? "SPEND",
-      budget: {
-        mem: Number(r.exUnits().mem()),
-        steps: Number(r.exUnits().steps()),
-      },
-    }));
-  },
-};
+interface FixedBudgets {
+  spend: Budget;
+  reward: Budget;
+  mint?: Budget;
+  cert?: Budget;
+}
+
+/**
+ * Create a deterministic Mesh evaluator returning fixed budgets for each redeemer tag
+ * instead of echoing MeshTxBuilder's provisional round-1 `maxTx / N` budgets.
+ */
+function createFixedBudgetEvaluator(budgets: FixedBudgets): IEvaluator {
+  return {
+    evaluateTx: async (txHex: string) => {
+      const parsed = Serialization.Transaction.fromCbor(
+        txHex as Serialization.TxCBOR
+      );
+      const redeemers = parsed.witnessSet().redeemers()?.values() ?? [];
+      return redeemers.map((r) => {
+        const tag = REDEEMER_TAG_NAMES[Number(r.tag())] ?? "SPEND";
+        const preset =
+          tag === "REWARD"
+            ? budgets.reward
+            : tag === "MINT"
+              ? (budgets.mint ?? DEFAULT_PQ_MINT_BUDGET)
+              : tag === "CERT"
+                ? (budgets.cert ?? { mem: 200_000, steps: 60_000_000 })
+                : budgets.spend;
+        return {
+          index: Number(r.index()),
+          tag,
+          budget: { mem: preset.mem, steps: preset.steps },
+        };
+      });
+    },
+  };
+}
 
 function assetUnit(policyId: string, assetNameHex: string): string {
   return `${policyId.toLowerCase()}${assetNameHex.toLowerCase()}`;
@@ -185,6 +207,7 @@ export class PqPreRotWallet {
   private readonly fetcher: IFetcher;
   private readonly submitter?: ISubmitter;
   private readonly preflightEvaluator?: IEvaluator;
+  private readonly network: Network;
   private readonly fundingWallet?: MeshWallet;
   private readonly spendExUnits: Budget;
   private readonly withdrawExUnits: Budget;
@@ -199,10 +222,11 @@ export class PqPreRotWallet {
     this.config = config;
     this.fetcher = options.fetcher;
     this.submitter = options.submitter;
+    this.network = options.network ?? "preprod";
     this.preflightEvaluator =
       options.evaluator ??
       (options.useLocalEvaluator
-        ? createLocalEvaluator(options.fetcher, options.network)
+        ? createLocalEvaluator(options.fetcher, this.network)
         : undefined);
     this.fundingWallet = options.fundingWallet;
     this.spendExUnits = options.spendExUnits ?? DEFAULT_PQ_SPEND_BUDGET;
@@ -460,6 +484,139 @@ export class PqPreRotWallet {
   }
 
   /**
+   * Run deterministic 2-pass WOTS+ tx assembly (`draft -> hash -> sign -> final`)
+   * with tight fixed ExUnits and optional pre-flight Scalus budget verification
+   * + safe auto-fit adjustment.
+   */
+  private async executeTwoPassWotsBuild(
+    nonce: number,
+    initialBudgets: FixedBudgets,
+    explicitExUnits: TxActionOptions["exUnits"],
+    buildWithSig: (sigHex: string, budgets: FixedBudgets) => Promise<string>
+  ): Promise<string> {
+    let curBudgets: FixedBudgets = {
+      spend: { ...initialBudgets.spend },
+      reward: { ...initialBudgets.reward },
+      mint: initialBudgets.mint ? { ...initialBudgets.mint } : undefined,
+      cert: initialBudgets.cert ? { ...initialBudgets.cert } : undefined,
+    };
+    const dummySig = "00".repeat(WOTS_SIG_LENGTH);
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const draftUnsignedTx = await buildWithSig(dummySig, curBudgets);
+      const msgHash = computeTxSigHashFromCbor(
+        this.config.nftPolicyId,
+        nonce,
+        draftUnsignedTx,
+        this.network
+      );
+
+      const realSig = this.wotsKeys.signDigest(
+        nonce,
+        this.config.nftPolicyId,
+        msgHash
+      );
+      const unsignedTx = await buildWithSig(realSig, curBudgets);
+
+      const finalMsgHash = computeTxSigHashFromCbor(
+        this.config.nftPolicyId,
+        nonce,
+        unsignedTx,
+        this.network
+      );
+      if (finalMsgHash !== msgHash) {
+        throw new Error(
+          `WOTS+ deterministic tx hash mismatch between draft (${msgHash}) and final (${finalMsgHash})`
+        );
+      }
+
+      if (!this.preflightEvaluator) {
+        return unsignedTx;
+      }
+
+      const actions = await this.preflightEvaluator.evaluateTx(unsignedTx);
+      const maxActual: Partial<Record<Action["tag"], Budget>> = {};
+      for (const act of actions) {
+        const prev = maxActual[act.tag];
+        maxActual[act.tag] = prev
+          ? {
+              mem: Math.max(prev.mem, act.budget.mem),
+              steps: Math.max(prev.steps, act.budget.steps),
+            }
+          : { mem: act.budget.mem, steps: act.budget.steps };
+      }
+
+      const adjustTag = (
+        tag: "SPEND" | "REWARD" | "MINT",
+        allocated: Budget,
+        isExplicit: boolean
+      ): { budget: Budget; changed: boolean } => {
+        const actual = maxActual[tag];
+        if (!actual) return { budget: allocated, changed: false };
+        if (actual.mem > allocated.mem || actual.steps > allocated.steps) {
+          if (isExplicit) {
+            throw new Error(
+              `WOTS+ ${tag} ExUnits (${actual.mem} mem, ${actual.steps} steps) exceed explicit budget (${allocated.mem} mem, ${allocated.steps} steps)`
+            );
+          }
+          return {
+            budget: {
+              mem: Math.ceil(Math.max(actual.mem, allocated.mem) * 1.2),
+              steps: Math.ceil(Math.max(actual.steps, allocated.steps) * 1.2),
+            },
+            changed: true,
+          };
+        }
+        // On first pass only, tighten loose default budgets down to actual * 1.15 to cut fees
+        if (
+          attempt === 0 &&
+          !isExplicit &&
+          (allocated.mem > actual.mem * 1.25 ||
+            allocated.steps > actual.steps * 1.25)
+        ) {
+          return {
+            budget: {
+              mem: Math.ceil(actual.mem * 1.15),
+              steps: Math.ceil(actual.steps * 1.15),
+            },
+            changed: true,
+          };
+        }
+        return { budget: allocated, changed: false };
+      };
+
+      const nextSpend = adjustTag(
+        "SPEND",
+        curBudgets.spend,
+        Boolean(explicitExUnits?.spend)
+      );
+      const nextReward = adjustTag(
+        "REWARD",
+        curBudgets.reward,
+        Boolean(explicitExUnits?.withdraw)
+      );
+      const nextMint = curBudgets.mint
+        ? adjustTag("MINT", curBudgets.mint, Boolean(explicitExUnits?.mint))
+        : { budget: undefined, changed: false };
+
+      if (!nextSpend.changed && !nextReward.changed && !nextMint.changed) {
+        return unsignedTx;
+      }
+
+      curBudgets = {
+        spend: nextSpend.budget,
+        reward: nextReward.budget,
+        mint: nextMint.budget,
+        cert: curBudgets.cert,
+      };
+    }
+
+    throw new Error(
+      "WOTS+ ExUnits auto-fit failed to converge after 4 attempts"
+    );
+  }
+
+  /**
    * Spend PQ Vault UTxOs + rotate WOTS+ commitment (`nonce -> nonce + 1`) using
    * two-pass deterministic signing (`computeTxSigHashFromCbor` -> 2,144-byte WOTS+ sig).
    * Zero Ed25519 keys are required for wallet authorization.
@@ -491,23 +648,26 @@ export class PqPreRotWallet {
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
 
-    const buildWithSig = async (sigHex: string): Promise<string> => {
-      // Disable auto-evaluation during draft/final build so fixed exUnits lock identical fee/inputs/outputs
+    const buildWithSig = async (
+      sigHex: string,
+      budgets: FixedBudgets
+    ): Promise<string> => {
+      // Fix exact ExUnits per tag during draft/final build so inputs, outputs & fee stay identical
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
-        evaluator: NOOP_EVALUATOR,
+        evaluator: createFixedBudgetEvaluator(budgets),
       });
 
-      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, spendEx);
+      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       for (const v of selectedVaults) {
-        this.attachScriptSpendInput(txBuilder, v, spendEx);
+        this.attachScriptSpendInput(txBuilder, v, budgets.spend);
       }
 
       this.attachWithdrawZero(
         txBuilder,
         encodePqSpendAndRotateRedeemer(sigHex, nextKey.pkRootHex),
-        withdrawEx
+        budgets.reward
       );
 
       const nextDatum = encodePqWalletDatum({
@@ -555,50 +715,12 @@ export class PqPreRotWallet {
       return txBuilder.complete();
     };
 
-    // Pass 1: Draft build with 2,144-byte zero placeholder to fix inputs, outputs & fee
-    const dummySig = "00".repeat(WOTS_SIG_LENGTH);
-    const draftUnsignedTx = await buildWithSig(dummySig);
-    const msgHash = computeTxSigHashFromCbor(
-      this.config.nftPolicyId,
+    const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
-      draftUnsignedTx
+      { spend: spendEx, reward: withdrawEx },
+      options?.exUnits,
+      buildWithSig
     );
-
-    // Pass 2: Sign fixed tx digest with WOTS+ key at currentNonce and rebuild
-    const realSig = this.wotsKeys.signDigest(
-      synced.datum.nonce,
-      this.config.nftPolicyId,
-      msgHash
-    );
-    const unsignedTx = await buildWithSig(realSig);
-
-    const finalMsgHash = computeTxSigHashFromCbor(
-      this.config.nftPolicyId,
-      synced.datum.nonce,
-      unsignedTx
-    );
-    if (finalMsgHash !== msgHash) {
-      throw new Error(
-        `WOTS+ deterministic tx hash mismatch between draft (${msgHash}) and final (${finalMsgHash})`
-      );
-    }
-
-    // Optional pre-flight evaluation (local Scalus or configured evaluator) without altering signed fee
-    if (this.preflightEvaluator) {
-      const actions = await this.preflightEvaluator.evaluateTx(unsignedTx);
-      for (const act of actions) {
-        if (act.tag === "REWARD") {
-          if (
-            act.budget.mem > withdrawEx.mem ||
-            act.budget.steps > withdrawEx.steps
-          ) {
-            throw new Error(
-              `WOTS+ withdraw ExUnits (${act.budget.mem} mem, ${act.budget.steps} steps) exceed configured budget (${withdrawEx.mem} mem, ${withdrawEx.steps} steps)`
-            );
-          }
-        }
-      }
-    }
 
     const signedTx = funding.wallet
       ? await funding.wallet.signTx(unsignedTx, true)
@@ -628,28 +750,44 @@ export class PqPreRotWallet {
     const funding = await this.resolveFundingContext(options);
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
-    const mintEx = options?.exUnits?.mint ?? { mem: 400_000, steps: 120_000_000 };
+    const mintEx = options?.exUnits?.mint ?? DEFAULT_PQ_MINT_BUDGET;
 
-    const buildWithSig = async (sigHex: string): Promise<string> => {
+    const buildWithSig = async (
+      sigHex: string,
+      budgets: FixedBudgets
+    ): Promise<string> => {
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
-        evaluator: NOOP_EVALUATOR,
+        evaluator: createFixedBudgetEvaluator(budgets),
       });
-      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, spendEx);
+      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       for (const v of synced.vaultUtxos) {
-        this.attachScriptSpendInput(txBuilder, v, spendEx);
+        this.attachScriptSpendInput(txBuilder, v, budgets.spend);
       }
       this.attachWithdrawZero(
         txBuilder,
         encodePqCloseRedeemer(sigHex),
-        withdrawEx
+        budgets.reward
       );
       txBuilder
         .mintPlutusScriptV3()
         .mint("-1", this.config.nftPolicyId, STATE_TOKEN_NAME_HEX)
         .mintingScript(threadNftScriptCbor)
-        .mintRedeemerValue(encodeBurnStateRedeemer(), "Mesh", mintEx)
+        .mintRedeemerValue(
+          encodeBurnStateRedeemer(),
+          "Mesh",
+          budgets.mint ?? mintEx
+        );
+
+      if (options?.invalidBefore !== undefined) {
+        txBuilder.invalidBefore(options.invalidBefore);
+      }
+      if (options?.invalidHereafter !== undefined) {
+        txBuilder.invalidHereafter(options.invalidHereafter);
+      }
+
+      txBuilder
         .txInCollateral(
           funding.collateralUtxo.input.txHash,
           funding.collateralUtxo.input.outputIndex,
@@ -660,19 +798,13 @@ export class PqPreRotWallet {
       return txBuilder.complete();
     };
 
-    const dummySig = "00".repeat(WOTS_SIG_LENGTH);
-    const draft = await buildWithSig(dummySig);
-    const msgHash = computeTxSigHashFromCbor(
-      this.config.nftPolicyId,
+    const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
-      draft
+      { spend: spendEx, reward: withdrawEx, mint: mintEx },
+      options?.exUnits,
+      buildWithSig
     );
-    const realSig = this.wotsKeys.signDigest(
-      synced.datum.nonce,
-      this.config.nftPolicyId,
-      msgHash
-    );
-    const unsignedTx = await buildWithSig(realSig);
+
     const signedTx = funding.wallet
       ? await funding.wallet.signTx(unsignedTx, true)
       : unsignedTx;

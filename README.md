@@ -10,7 +10,7 @@ Cardano **Smart Contract Wallet (SCW)** with **hash-committed key pre-rotation**
 | --- | --- | --- | --- |
 | **1. Public Pre-Rotation (`wallet.ak`)** | Thread NFT + `blake2b_256(vkh)` + `withdraw-zero` | Keys at rest are never exposed on-chain; each spend enforces forward rotation (`nonce + 1`) | ~20s public mempool window during spend |
 | **2. Private SPO Mempool (`PrivateRelaySubmitter`)** | Direct CBOR/Ogmios submission + local Scalus eval + `invalidHereafter` TTL | Eliminates public ~20s mempool exposure without L1 changes | Relies on chosen SPO/conortium relay; latency scales with SPO stake |
-| **3. Post-Quantum On-Chain (`wallet_pq.ak`)** | WOTS+ over Blake2b-256 (`n=32, w=16`, 67 chains) + deterministic `compute_tx_sig_hash` | Eliminates Ed25519 completely (immune to mempool & short-reorg quantum attacks) | 2,144-byte signature in `withdraw` redeemer (~2.6M mem / ~0.85B cpu) |
+| **3. Post-Quantum On-Chain (`wallet_pq.ak`)** | WOTS+ over Blake2b-256 (`n=32, w=16`, 67 chains) + hardened `compute_tx_sig_hash` | Eliminates Ed25519 completely & prevents TTL/withdrawal/certificate malleability (immune to mempool & short-reorg quantum attacks) | 2,144-byte sig in `withdraw` redeemer (`~2.7M–3.3M mem` / `~0.89B–1.15B cpu`, `0.58–0.62 tADA` total tx fee) |
 
 ---
 
@@ -71,7 +71,7 @@ await wallet.spendAndRotate(outputs, {
 
 - **Parameters**: Winternitz `w = 16`, `n = 32` bytes (Blake2b-256), `len1 = 64` message nibbles + `len2 = 3` checksum nibbles = `67` chains (`2,144`-byte signature).
 - **Per-tx Salt**: `derive_tx_salt(nft_policy_id, nonce)` = 16-byte prefix of `blake2b_256(nft_policy_id || uint32BE(nonce))`.
-- **Cycle-Free Signing Digest (`compute_tx_sig_hash`)**: Computed strictly over `(nft_policy_id, nonce, fee, sorted inputs, outputs, sorted mint)` — avoiding the circular dependency between `redeemer` and `script_data_hash`. The off-chain `PqPreRotWallet` executes a deterministic 2-pass build (2,144-byte zero placeholder -> sign exact digest -> rebuild with real signature & verify digest invariance).
+- **Cycle-Free Hardened Signing Digest (`compute_tx_sig_hash`)**: Computed strictly over `(nft_policy_id, nonce, fee, sorted inputs, outputs, sorted mint, validity_range, sorted withdrawals, certificates)` — avoiding the circular dependency between `redeemer` and `script_data_hash` while eliminating malleability on TTL slots, stake withdrawals, or certificates. The off-chain `PqPreRotWallet` runs a deterministic 2-pass build (2,144-byte zero placeholder -> sign exact digest -> rebuild with real signature & verify digest invariance) combined with `createFixedBudgetEvaluator` and automatic Scalus `ExUnits` tightening (`~1.15x` safety margin), cutting live WOTS+ fees by **71.3%** (`2.060554 tADA` -> `0.591871 tADA`).
 - **Zero Ed25519 Wallet Keys**: `wallet_pq.ak` requires **0** `extra_signatories` from the wallet itself.
 
 ---
@@ -90,7 +90,7 @@ cardano-prerot-scw/
 │   └── validators/
 │       ├── thread_nft.ak           # One-shot Thread NFT policy + 7 unit tests
 │       ├── wallet.ak               # v1 Ed25519 pre-rotation SCW + 22 unit tests
-│       ├── wallet_pq.ak            # v2 WOTS+ post-quantum SCW + 5 unit tests
+│       ├── wallet_pq.ak            # v2 WOTS+ post-quantum SCW + 8 unit tests (incl. TTL/withdrawal/cert tamper)
 │       └── ref_lock.ak             # Always-fail Reference Script lock + 1 unit test
 └── offchain/
     ├── package.json                # ESM TypeScript library (@meshsdk/core v1.9.2)
@@ -117,7 +117,8 @@ cardano-prerot-scw/
         ├── deploy-ref-script.ts       # Phase 3: publish Reference Script on Preprod
         ├── e2e-preprod.ts             # Phase 3: full v1 Preprod E2E lifecycle test
         ├── e2e-preprod-batch-close.ts # Phase 3: multi-asset 8-UTxO batching + Close
-        └── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
+        ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
+        └── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
 ```
 
 ---
@@ -152,6 +153,7 @@ cp .env.example .env
 pnpm run preprod:e2e             # Phase 1-3: initWallet, ref_lock, 5x spendAndRotate, rotateOnly, recovery
 pnpm run preprod:e2e-batch-close # Phase 3: 1000 PREROT_TEST + 8-UTxO batch spend + full Close
 pnpm run preprod:e2e-pq          # Phase 4: wallet_pq setup, atomic Migrate, 2x live WOTS+ spends, recovery
+pnpm run preprod:e2e-pq-hardened # Phase 4: hardened WOTS+ with invalidHereafter TTL, tight ExUnits & PqClose
 ```
 
 ---
@@ -178,11 +180,21 @@ pnpm run preprod:e2e-pq          # Phase 4: wallet_pq setup, atomic Migrate, 2x 
 | **3 (Batch)** | Mint `1000 PREROT_TEST` + 8 datumless Vault UTxOs | `5129c9866c25583d1dc422bf150f6fd19ebc96f01fb23f2db9d774ce0a5f98f7` |
 | **3 (Batch)** | Batch `spendAndRotate` (9 Plutus V3 inputs, `600 PREROT_TEST`) | `68eb075ceb1d666c6e7844714ad10ac738f822cd31b8bf2dc3f5b657f598e32c` |
 | **3 (Close)** | `closeWallet()` (NFT burn + stake deregister + full sweep) | `8c800d82db508bd1b151891e869065572bee56ff2d7140a2a1e8e953a0505b30` |
+| **4 (Hardened)** | `initWallet()` (isolated account `3'`, Thread NFT `60a36607...`) | `0d84af9b0e9f206df3ec5d5d0284ad6ee541712c698bbd99a357810f2894712e` |
+| **4 (Hardened)** | `wallet_pq` (`f3a3126c...`) stake reg + `ref_lock` | `da4ae85b2fb960aa00f9fdc6a8fb08069c44c3b577cb9fe7dd2e04da9ca99590` |
+| **4 (Hardened)** | Atomic `Migrate` (`v1 -> hardened wallet_pq`) | `672a1c1f8c9775317d42281706c62f46c8ea89a251cef7e48ef446f71beb8451` |
+| **4 (Hardened)** | WOTS+ `spendAndRotate` (`nonce 0 -> 1`, TTL `140610035`) | `dd94c7a0e266aa8f7223b053941ffb5d25eb81806cf8edf5d51510a741d28e80` |
+| **4 (Hardened)** | WOTS+ `spendAndRotate` (`nonce 1 -> 2`, TTL `140610053`) | `b285d144ffe53803162d1b9f690d88b2b51fea3559af89deea1c453dc04b850d` |
+| **4 (Hardened)** | `PqClose` (WOTS+ burn NFT + TTL + full sweep, `0` holders) | `a709d627506fdf3542add836e75e6868a1e3acb1432411baf0a0159c3e4ae555` |
 
-### Batching & Multi-Asset Benchmark (Preprod, Reference Script)
+### Benchmarks on Live Preprod (Reference Script)
 
-| Scenario | Script Inputs (`spend` + `withdraw-zero`) | Tx Size | Fee (tADA) | Outcome |
+| Scenario | Script Purposes & Budgets | Tx Size | Fee (tADA) | Outcome |
 | --- | --- | --- | --- | --- |
-| **Single Vault `spendAndRotate`** | 1 Vault + 1 State (`2` spend + `1` withdraw) | — | `0.243324` | Rotates `nonce`, keeps leftover Vault in SCW |
-| **8-UTxO Multi-Asset Batch `spendAndRotate`** | 8 Vault + 1 State (`9` spend + `1` withdraw) | `1,419 B` | `0.310600` | Sends `12 tADA + 600 PREROT_TEST`, keeps `400 PREROT_TEST` |
-| **Full `Close` (Burn + Deregister)** | 1 Vault + 1 State (`2` spend + `1` withdraw + `1` mint + `1` cert) | `1,298 B` | `0.257772` | `0` SCW UTxOs left, `0` Thread NFT holders, 2 tADA deposit refunded |
+| **v1 Single Vault `spendAndRotate`** | `2` spend + `1` withdraw | — | `0.243324` | Rotates `nonce`, keeps leftover Vault in SCW |
+| **v1 8-UTxO Multi-Asset Batch** | `9` spend + `1` withdraw | `1,419 B` | `0.310600` | Sends `12 tADA + 600 PREROT_TEST`, keeps `400 PREROT_TEST` |
+| **v1 Full `Close` (Burn + Deregister)** | `2` spend + `1` withdraw + `1` mint + `1` cert | `1,298 B` | `0.257772` | `0` SCW UTxOs left, `0` Thread NFT holders, 2 tADA refunded |
+| **v2 WOTS+ Baseline (`NOOP` budget)** | `2` spend (`5.83M` mem) + `1` reward (`5.83M` mem) | `3,006 B` | `2.060554` | Functional before `ExUnits` tightening |
+| **v2 WOTS+ Hardened Cycle 1 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,024,298 mem / 1.00B cpu`) | `3,013 B` | `0.591871` | **-71.3% fee** via `createFixedBudgetEvaluator` + `invalidHereafter` |
+| **v2 WOTS+ Hardened Cycle 2 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,300,000 mem / 1.15B cpu`) | `3,013 B` | `0.618278` | Verified on Preprod + zero-state recovery at `nonce = 2` |
+| **v2 WOTS+ Hardened `PqClose` (TTL)** | `2` spend + `1` mint (`32,233 mem`) + `1` reward (`2,712,180 mem / 888.65M cpu`) | `3,244 B` | `0.578257` | Thread NFT burned, `0` holders, full Vault sweep |

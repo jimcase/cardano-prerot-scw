@@ -1,10 +1,17 @@
 use aiken/builtin
 use aiken/collection/list
 use aiken/crypto.{blake2b_256}
-use cardano/address.{Inline, Pointer, Script, VerificationKey}
+use aiken/interval.{Finite, NegativeInfinity, PositiveInfinity}
+use cardano/address.{Credential, Inline, Pointer, Script, VerificationKey}
 use cardano/assets.{AssetName, PolicyId}
+use cardano/certificate.{
+  AlwaysAbstain, AlwaysNoConfidence, Certificate, Delegate,
+  DelegateBlockProduction, DelegateBoth, DelegateCredential,
+  DelegateRepresentative, DelegateVote, RegisterAndDelegateCredential,
+  RegisterCredential, Registered, UnregisterCredential,
+}
 use cardano/transaction.{
-  DatumHash, InlineDatum, Input, NoDatum, Output, Transaction,
+  DatumHash, InlineDatum, Input, NoDatum, Output, Transaction, ValidityRange,
 }
 
 /// WOTS+ parameters: Winternitz w=16, n=32 bytes (Blake2b-256),
@@ -155,22 +162,47 @@ pub fn verify_wots_signature(
   ) == expected_pk_root
 }
 
+fn encode_credential(cred: Credential) -> ByteArray {
+  when cred is {
+    VerificationKey(h) -> builtin.cons_bytearray(0, h)
+    Script(h) -> builtin.cons_bytearray(1, h)
+  }
+}
+
 fn encode_output_credentials(output: Output) -> ByteArray {
-  let pay_bytes =
-    when output.address.payment_credential is {
-      VerificationKey(h) -> builtin.cons_bytearray(0, h)
-      Script(h) -> builtin.cons_bytearray(1, h)
-    }
+  let pay_bytes = encode_credential(output.address.payment_credential)
   let stake_bytes =
     when output.address.stake_credential is {
       None -> #[0]
-      Some(Inline(VerificationKey(h))) ->
-        builtin.cons_bytearray(1, builtin.cons_bytearray(0, h))
-      Some(Inline(Script(h))) ->
-        builtin.cons_bytearray(1, builtin.cons_bytearray(1, h))
+      Some(Inline(cred)) -> builtin.cons_bytearray(1, encode_credential(cred))
       Some(Pointer { .. }) -> #[2]
     }
   builtin.append_bytearray(pay_bytes, stake_bytes)
+}
+
+fn encode_drep(drep: DelegateRepresentative) -> ByteArray {
+  when drep is {
+    Registered(c) -> builtin.cons_bytearray(0, encode_credential(c))
+    AlwaysAbstain -> #[1]
+    AlwaysNoConfidence -> #[2]
+  }
+}
+
+fn encode_delegate(del: Delegate) -> ByteArray {
+  when del is {
+    DelegateBlockProduction { stake_pool } ->
+      builtin.cons_bytearray(0, stake_pool)
+    DelegateVote { delegate_representative } ->
+      builtin.cons_bytearray(1, encode_drep(delegate_representative))
+    DelegateBoth { stake_pool, delegate_representative } ->
+      builtin.cons_bytearray(
+        2,
+        builtin.append_bytearray(
+          stake_pool,
+          encode_drep(delegate_representative),
+        ),
+      )
+  }
 }
 
 fn hash_non_ada_assets(
@@ -283,10 +315,93 @@ fn hash_mint(
   }
 }
 
+fn hash_validity_range(range: ValidityRange, acc: ByteArray) -> ByteArray {
+  let lo_bytes =
+    when range.lower_bound.bound_type is {
+      NegativeInfinity -> #[0]
+      Finite(ms) ->
+        builtin.cons_bytearray(1, builtin.integer_to_bytearray(True, 8, ms))
+      PositiveInfinity -> #[2]
+    }
+  let hi_bytes =
+    when range.upper_bound.bound_type is {
+      PositiveInfinity -> #[0]
+      Finite(ms) ->
+        builtin.cons_bytearray(1, builtin.integer_to_bytearray(True, 8, ms))
+      NegativeInfinity -> #[2]
+    }
+  blake2b_256(
+    builtin.append_bytearray(acc, builtin.append_bytearray(lo_bytes, hi_bytes)),
+  )
+}
+
+fn hash_withdrawals(
+  withdrawals: Pairs<Credential, Int>,
+  acc: ByteArray,
+) -> ByteArray {
+  when withdrawals is {
+    [] -> acc
+    [Pair(cred, amount), ..tail] -> {
+      let payload =
+        builtin.append_bytearray(
+          acc,
+          builtin.append_bytearray(
+            encode_credential(cred),
+            builtin.integer_to_bytearray(True, 8, amount),
+          ),
+        )
+      hash_withdrawals(tail, blake2b_256(payload))
+    }
+  }
+}
+
+fn hash_certificates(certs: List<Certificate>, acc: ByteArray) -> ByteArray {
+  when certs is {
+    [] -> acc
+    [cert, ..tail] -> {
+      let cert_bytes =
+        when cert is {
+          RegisterCredential { credential, .. } ->
+            builtin.cons_bytearray(0, encode_credential(credential))
+          UnregisterCredential { credential, .. } ->
+            builtin.cons_bytearray(1, encode_credential(credential))
+          DelegateCredential { credential, delegate } ->
+            builtin.cons_bytearray(
+              2,
+              builtin.append_bytearray(
+                encode_credential(credential),
+                encode_delegate(delegate),
+              ),
+            )
+          RegisterAndDelegateCredential { credential, delegate, deposit } ->
+            builtin.cons_bytearray(
+              3,
+              builtin.append_bytearray(
+                encode_credential(credential),
+                builtin.append_bytearray(
+                  encode_delegate(delegate),
+                  builtin.integer_to_bytearray(True, 8, deposit),
+                ),
+              ),
+            )
+          _ ->
+            builtin.cons_bytearray(
+              0xff,
+              blake2b_256(builtin.serialise_data(cert)),
+            )
+        }
+      hash_certificates(
+        tail,
+        blake2b_256(builtin.append_bytearray(acc, cert_bytes)),
+      )
+    }
+  }
+}
+
 /// Deterministic 32-byte transaction signing digest computed strictly from
 /// ledger-fixed transaction fields (`nft_policy_id`, `nonce`, `fee`, `inputs`,
-/// `outputs`, `mint`), avoiding the circular dependency between redeemers and
-/// `script_data_hash`.
+/// `outputs`, `mint`, `validity_range`, `withdrawals`, `certificates`),
+/// avoiding the circular dependency between redeemers and `script_data_hash`.
 pub fn compute_tx_sig_hash(
   nft_policy_id: PolicyId,
   nonce: Int,
@@ -304,7 +419,10 @@ pub fn compute_tx_sig_hash(
     )
   let h1 = hash_inputs(tx.inputs, h0)
   let h2 = hash_outputs(tx.outputs, h1)
-  hash_mint(assets.flatten(tx.mint), h2)
+  let h3 = hash_mint(assets.flatten(tx.mint), h2)
+  let h4 = hash_validity_range(tx.validity_range, h3)
+  let h5 = hash_withdrawals(tx.withdrawals, h4)
+  hash_certificates(tx.certificates, h5)
 }
 
 /// Helper used by tests to sign a 32-byte digest with deterministic WOTS+ secrets.
