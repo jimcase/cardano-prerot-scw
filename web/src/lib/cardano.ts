@@ -9,8 +9,10 @@ import {
 } from "@meshsdk/core";
 import {
   STATE_TOKEN_NAME_HEX,
+  decodeMultisigDatum,
   decodePqWalletDatum,
   derivePqWalletScripts,
+  type MultisigDatumModel,
   type PqWalletDatumModel,
   type PqWalletScriptConfig,
 } from "@cardano-prerot/scw-offchain/browser";
@@ -73,10 +75,14 @@ export interface NativeAssetBalance {
 }
 
 export interface LiveVaultSnapshot {
+  kind: "single-sig" | "multisig";
   config: PqWalletScriptConfig;
   stateUtxo: UTxO;
   vaultUtxos: UTxO[];
-  datum: PqWalletDatumModel;
+  datum?: PqWalletDatumModel;
+  multisigDatum?: MultisigDatumModel;
+  nonce: number;
+  version: number;
   totalVaultLovelace: bigint;
   totalStateLovelace: bigint;
   nativeAssets: NativeAssetBalance[];
@@ -115,7 +121,8 @@ export function hexToAsciiSafe(hex: string): string {
 
 export async function inspectVaultOnChain(
   fetcher: IFetcher,
-  config: PqWalletScriptConfig
+  config: PqWalletScriptConfig,
+  vaultType?: "single-sig" | "multisig"
 ): Promise<LiveVaultSnapshot> {
   const utxos = await fetcher.fetchAddressUTxOs(config.walletAddress);
   const nftUnit = `${config.nftPolicyId.toLowerCase()}${STATE_TOKEN_NAME_HEX}`;
@@ -133,9 +140,24 @@ export async function inspectVaultOnChain(
 
   const stateUtxo = stateMatches[0]!;
   if (!stateUtxo.output.plutusData) {
-    throw new Error("State UTxO is missing inline PqWalletDatum");
+    throw new Error("State UTxO is missing inline PqWalletDatum/MultisigDatum");
   }
-  const datum = decodePqWalletDatum(stateUtxo.output.plutusData);
+
+  let kind: "single-sig" | "multisig" = vaultType ?? "single-sig";
+  let datum: PqWalletDatumModel | undefined;
+  let multisigDatum: MultisigDatumModel | undefined;
+
+  if (vaultType === "multisig") {
+    multisigDatum = decodeMultisigDatum(stateUtxo.output.plutusData);
+  } else {
+    try {
+      datum = decodePqWalletDatum(stateUtxo.output.plutusData);
+      kind = "single-sig";
+    } catch {
+      multisigDatum = decodeMultisigDatum(stateUtxo.output.plutusData);
+      kind = "multisig";
+    }
+  }
 
   const vaultUtxos = utxos.filter(
     (u) =>
@@ -180,10 +202,14 @@ export async function inspectVaultOnChain(
   );
 
   return {
+    kind,
     config,
     stateUtxo,
     vaultUtxos,
     datum,
+    multisigDatum,
+    nonce: datum?.nonce ?? multisigDatum?.txNonce ?? 0,
+    version: datum?.version ?? multisigDatum?.version ?? 2,
     totalVaultLovelace,
     totalStateLovelace,
     nativeAssets,

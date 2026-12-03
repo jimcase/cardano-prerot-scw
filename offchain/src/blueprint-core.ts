@@ -154,6 +154,50 @@ export function derivePqWalletScripts(
 }
 
 /**
+ * Derive the Phase B On-Chain M-of-N Post-Quantum Multisig (`wallet_multisig_pq`)
+ * validator parameterized by a Thread NFT `nftPolicyId`.
+ */
+export function deriveMultisigPqWalletScripts(
+  nftPolicyId: string,
+  networkId: 0 | 1 = 0,
+  blueprint: PlutusBlueprint = BUNDLED_BLUEPRINT
+): PqWalletScriptConfig {
+  const compiled = findValidator(
+    blueprint,
+    "wallet_multisig_pq.wallet_multisig_pq.spend"
+  ).compiledCode;
+
+  const walletScriptCbor = applyParamsToScript(
+    compiled,
+    [nftPolicyId.toLowerCase()],
+    "Mesh"
+  );
+  const walletScriptHash = resolveScriptHash(walletScriptCbor, "V3");
+
+  const { address: walletAddress } = serializePlutusScript(
+    { code: walletScriptCbor, version: "V3" },
+    walletScriptHash,
+    networkId,
+    true
+  );
+
+  const rewardAddress = serializeRewardAddress(
+    walletScriptHash,
+    true,
+    networkId
+  ) as string;
+
+  return {
+    networkId,
+    nftPolicyId: nftPolicyId.toLowerCase(),
+    walletScriptHash,
+    walletAddress,
+    rewardAddress,
+    walletScriptCbor,
+  };
+}
+
+/**
  * Derive the immutable `ref_lock` script CBOR, hash, and address used in Phase 3/4
  * for permanently locking Reference Script UTxOs on-chain.
  */

@@ -15,6 +15,13 @@ export interface StoredVaultRecord {
   config: PqWalletScriptConfig;
   encryptedSeed?: EncryptedSeedPayload;
   isDemo?: boolean;
+  vaultType?: "single-sig" | "multisig";
+  multisigMeta?: {
+    threshold: number;
+    cosignerCount: number;
+    localSignerIndex?: number;
+    cosignerLabels?: string[];
+  };
 }
 
 const STORAGE_VAULTS_KEY = "pq_vault_records_v1";
@@ -289,6 +296,28 @@ export function parseImportedVaultJson(rawJson: string): StoredVaultRecord {
   }
 
   const policy = cfg.nftPolicyId.toLowerCase();
+  const vaultType =
+    obj.vaultType === "multisig" ? "multisig" : obj.vaultType === "single-sig" ? "single-sig" : undefined;
+  const rawMeta = obj.multisigMeta as Record<string, unknown> | undefined;
+  const multisigMeta =
+    rawMeta &&
+    typeof rawMeta === "object" &&
+    typeof rawMeta.threshold === "number" &&
+    typeof rawMeta.cosignerCount === "number"
+      ? {
+          threshold: rawMeta.threshold,
+          cosignerCount: rawMeta.cosignerCount,
+          ...(typeof rawMeta.localSignerIndex === "number"
+            ? { localSignerIndex: rawMeta.localSignerIndex }
+            : {}),
+          ...(Array.isArray(rawMeta.cosignerLabels)
+            ? {
+                cosignerLabels: rawMeta.cosignerLabels.map((l) => String(l)),
+              }
+            : {}),
+        }
+      : undefined;
+
   return {
     id:
       typeof obj.id === "string" && obj.id !== "demo-preprod-v2"
@@ -307,6 +336,8 @@ export function parseImportedVaultJson(rawJson: string): StoredVaultRecord {
       nftPolicyId: policy,
     },
     encryptedSeed,
+    vaultType,
+    multisigMeta,
     isDemo: false,
   };
 }

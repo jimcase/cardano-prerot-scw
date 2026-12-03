@@ -20,6 +20,7 @@ export {
   deriveThreadNftScript,
   deriveWalletScripts,
   derivePqWalletScripts,
+  deriveMultisigPqWalletScripts,
   getRefLockScript,
   type PqWalletScriptConfig,
 } from "./blueprint-core.js";

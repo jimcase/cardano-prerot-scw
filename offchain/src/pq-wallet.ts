@@ -39,6 +39,7 @@ import {
   computeTxSigHashFromCbor,
   decodePqWalletDatum,
   encodePqCloseRedeemer,
+  encodePqMigrateRedeemer,
   encodePqSpendAndRotateRedeemer,
   encodePqWalletDatum,
   type DerivedWotsKey,
@@ -71,7 +72,7 @@ const REDEEMER_TAG_NAMES: Record<number, Action["tag"]> = {
   3: "REWARD",
 };
 
-interface FixedBudgets {
+export interface FixedBudgets {
   spend: Budget;
   reward: Budget;
   mint?: Budget;
@@ -82,7 +83,7 @@ interface FixedBudgets {
  * Create a deterministic Mesh evaluator returning fixed budgets for each redeemer tag
  * instead of echoing MeshTxBuilder's provisional round-1 `maxTx / N` budgets.
  */
-function createFixedBudgetEvaluator(budgets: FixedBudgets): IEvaluator {
+export function createFixedBudgetEvaluator(budgets: FixedBudgets): IEvaluator {
   return {
     evaluateTx: async (txHex: string) => {
       const parsed = Serialization.Transaction.fromCbor(
@@ -1283,6 +1284,92 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx, mint: mintEx },
+      options?.exUnits,
+      buildWithSig
+    );
+
+    const signedTx = funding.wallet
+      ? await funding.wallet.signTx(unsignedTx, true)
+      : unsignedTx;
+
+    let txHash: string | undefined;
+    if (options?.submit ?? this.autoSubmit) {
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        funding.wallet
+      );
+    }
+    return { unsignedTx, signedTx, txHash };
+  }
+
+  /**
+   * Atomically migrate funds + singleton Thread NFT from this single-sig `v2`
+   * `wallet_pq` Vault to another validator (such as `wallet_multisig_pq` v3)
+   * using a WOTS+ `PqMigrate` proof.
+   */
+  async migrateWallet(
+    targetScriptHash: string,
+    targetAddress: string,
+    targetInlineDatum: Data,
+    options?: TxActionOptions
+  ): Promise<TxBuildResult> {
+    const synced = await this.syncWallet();
+    const funding = await this.resolveFundingContext(options);
+    const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
+    const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+
+    const buildWithSig = async (
+      sigHex: string,
+      budgets: FixedBudgets
+    ): Promise<string> => {
+      const txBuilder = new MeshTxBuilder({
+        fetcher: this.fetcher,
+        submitter: this.submitter,
+        evaluator: createFixedBudgetEvaluator(budgets),
+      });
+
+      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
+      for (const v of synced.vaultUtxos) {
+        this.attachScriptSpendInput(txBuilder, v, budgets.spend);
+      }
+
+      this.attachWithdraw(
+        txBuilder,
+        encodePqMigrateRedeemer(sigHex, targetScriptHash),
+        budgets.reward
+      );
+
+      const preservedStateAmount: Asset[] = synced.stateUtxo.output.amount.map(
+        (a) => ({ unit: a.unit, quantity: a.quantity })
+      );
+
+      txBuilder
+        .txOut(targetAddress, preservedStateAmount)
+        .txOutInlineDatumValue(targetInlineDatum);
+
+      if (options?.invalidBefore !== undefined) {
+        txBuilder.invalidBefore(options.invalidBefore);
+      }
+      if (options?.invalidHereafter !== undefined) {
+        txBuilder.invalidHereafter(options.invalidHereafter);
+      }
+
+      txBuilder
+        .txInCollateral(
+          funding.collateralUtxo.input.txHash,
+          funding.collateralUtxo.input.outputIndex,
+          funding.collateralUtxo.output.amount,
+          funding.collateralUtxo.output.address
+        )
+        .changeAddress(targetAddress);
+
+      return txBuilder.complete();
+    };
+
+    const unsignedTx = await this.executeTwoPassWotsBuild(
+      synced.datum.nonce,
+      { spend: spendEx, reward: withdrawEx },
       options?.exUnits,
       buildWithSig
     );

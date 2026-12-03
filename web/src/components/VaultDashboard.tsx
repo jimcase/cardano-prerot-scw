@@ -120,17 +120,23 @@ export function VaultDashboard({
           </div>
           <div className="mt-3 flex items-baseline gap-2.5">
             <span className="text-2xl font-bold text-emerald-300">
-              {snapshot ? `Nonce #${snapshot.datum.nonce}` : "—"}
+              {snapshot
+                ? snapshot.kind === "multisig" && snapshot.multisigDatum
+                  ? `${snapshot.multisigDatum.threshold}-of-${snapshot.multisigDatum.cosigners.length} · tx #${snapshot.multisigDatum.txNonce}`
+                  : `Nonce #${snapshot.nonce}`
+                : "—"}
             </span>
             {snapshot && (
               <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
-                v{snapshot.datum.version}
+                v{snapshot.version}
               </span>
             )}
           </div>
           <div className="mt-1 truncate font-mono text-[11px] text-slate-400">
             {snapshot
-              ? `next_pk_root: ${shortenHash(snapshot.datum.nextPkRoot, 12, 10)}`
+              ? snapshot.multisigDatum
+                ? `Cosigners: ${snapshot.multisigDatum.cosigners.map((c, i) => `#${i}:n${c.signerNonce}`).join(" · ")}`
+                : `next_pk_root: ${shortenHash(snapshot.datum?.nextPkRoot ?? "", 12, 10)}`
               : "Inline PqWalletDatum committed on Thread NFT UTxO"}
           </div>
         </div>
@@ -383,6 +389,45 @@ export function VaultDashboard({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {snapshot?.multisigDatum && (
+        <div className="rounded-2xl border border-cyan-500/25 bg-slate-900/70 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Multisig Cosigner Quorum ({snapshot.multisigDatum.threshold}-of-
+              {snapshot.multisigDatum.cosigners.length})
+            </h3>
+            <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[11px] text-cyan-300">
+              tx_nonce #{snapshot.multisigDatum.txNonce}
+            </span>
+          </div>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {snapshot.multisigDatum.cosigners.map((c, idx) => (
+              <div
+                key={idx}
+                className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-200">
+                    Cosigner #{idx}
+                    {vault.multisigMeta?.localSignerIndex === idx && (
+                      <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                        You
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-mono text-[11px] text-cyan-300">
+                    signer_nonce #{c.signerNonce}
+                  </span>
+                </div>
+                <div className="mt-1 truncate font-mono text-[11px] text-slate-400">
+                  {shortenHash(c.pkRoot, 12, 10)}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

@@ -511,3 +511,33 @@ fn compute_checksum_for_test(msg: ByteArray, byte_idx: Int, acc: Int) -> Int {
     )
   }
 }
+
+/// Protocol version identifier stored in `MultisigDatum`.
+pub const multisig_pq_version: Int = 3
+
+/// Derive a 16-byte per-signer isolated domain salt from
+/// `(nft_policy_id, signer_index, signer_nonce)` so cosigners never share
+/// WOTS+ masks and non-participating cosigners can keep their committed
+/// `pk_root` intact across unrelated `tx_nonce` increments.
+pub fn derive_multisig_signer_salt(
+  nft_policy_id: PolicyId,
+  signer_index: Int,
+  signer_nonce: Int,
+) -> ByteArray {
+  builtin.slice_bytearray(
+    0,
+    16,
+    blake2b_256(
+      builtin.append_bytearray(
+        "MSIG",
+        builtin.append_bytearray(
+          nft_policy_id,
+          builtin.append_bytearray(
+            builtin.integer_to_bytearray(True, 4, signer_index),
+            builtin.integer_to_bytearray(True, 4, signer_nonce),
+          ),
+        ),
+      ),
+    ),
+  )
+}

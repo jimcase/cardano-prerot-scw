@@ -57,11 +57,12 @@ Before modifying validators, serializers, or transaction builders, keep these in
    - `compute_tx_sig_hash` in [`onchain/lib/prerot/wots.ak`](./onchain/lib/prerot/wots.ak) and `computeTxSigHashFromCbor` in [`offchain/src/wots.ts`](./offchain/src/wots.ts) **must** serialize and hash the exact same fields in the exact same order (`nft_policy_id`, `nonce`, `fee`, sorted inputs, outputs, sorted mint, validity range, sorted withdrawals, certificates).
    - Any divergence will pass Aiken or JS unit tests in isolation while failing on Scalus Plutus V3 and Preprod.
 2. **WOTS+ One-Time Signature Safety**
-   - Every WOTS+ key derived at `(nftPolicyId, nonce)` is **strictly single-use**. Never reuse a `nonce`, and preserve `PendingNonceLock` safeguards in `web/` whenever adding new transaction-submitting flows.
+   - Every single-sig WOTS+ key derived at `(nftPolicyId, nonce)` and every multisig cosigner key derived at `(nftPolicyId, signerIndex, signerNonce)` is **strictly single-use**. Never reuse a nonce, and preserve `PendingNonceLock` safeguards in `web/` whenever adding new transaction-submitting flows.
 3. **Script Hash Stability**
    - Any change to `onchain/validators/` changes the parameterized script hashes, payment credentials, and stake addresses. Update any affected fixtures or tests and add both Aiken unit tests and Scalus Vitest tests covering every new redeemer or failure branch.
-4. **Deterministic 2-Pass Build & Tight `ExUnits`**
+4. **Deterministic 2-Pass Build, `.pqtx` Pinning & Tight `ExUnits`**
    - `PqPreRotWallet` computes a deterministic zeroed 2,144-byte placeholder pass, signs the exact tx digest, rebuilds with the real WOTS+ signature, verifies digest invariance, and tightens execution budgets via `createFixedBudgetEvaluator` + Scalus. Never bypass the digest invariance check.
+   - `MultisigPqWallet` freezes Stage 1 proposals via `freezeProposal` with `computeMultisigRewardBudget(M)` and a pinned `+2,500` lovelace `setFee` margin so `assembleAndSubmit` stays digest-invariant across distinct CIP-30 collateral owners.
 
 ---
 
@@ -70,10 +71,10 @@ Before modifying validators, serializers, or transaction builders, keep these in
 All pull requests **must** pass all offline suites cleanly with zero warnings or skipped assertions:
 
 ```bash
-# 1. On-chain Aiken suite (38/38 checks, 0 warnings)
+# 1. On-chain Aiken suite (46/46 checks, 0 warnings)
 cd onchain && aiken check
 
-# 2. Off-chain SDK + local Scalus Plutus V3 VM suite (6 files, 21/21 tests)
+# 2. Off-chain SDK + local Scalus Plutus V3 VM suite (7 files, 25/25 tests)
 cd ../offchain && pnpm run typecheck && pnpm run build && pnpm test
 
 # 3. Backend proxy unit suite (5/5 tests)
@@ -89,7 +90,7 @@ When changing validators, datum/redeemer codecs, staking certificates, or transa
 
 1. Copy `offchain/.env.example` to `offchain/.env` and fund a **disposable Preprod wallet** via the Cardano Preprod Faucet.
 2. Run the relevant `preprod:e2e*` script(s) documented in [`README.md`](./README.md#live-cardano-preprod-e2e-suites).
-3. Ensure every test vault is cleanly terminated with `closeWallet()` / `PqClose` so Thread NFTs are burned and tADA is swept back.
+3. Ensure every test vault is cleanly terminated with `closeWallet()` / `PqClose` / `MultisigClose` so Thread NFTs are burned and tADA is swept back.
 4. Never test with a wallet containing Mainnet funds or personal/production secrets.
 
 ---

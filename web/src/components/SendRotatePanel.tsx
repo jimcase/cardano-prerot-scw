@@ -179,7 +179,7 @@ export function SendRotatePanel({
         throw new Error("Transaction built but did not return a txHash.");
       }
 
-      const usedNonce = snapshot?.datum.nonce ?? 0;
+      const usedNonce = snapshot?.nonce ?? 0;
       onTxSubmitted(
         res.txHash,
         `Post-Quantum WOTS+ Spend & Rotate (nonce ${usedNonce} -> ${usedNonce + 1}) submitted`,
@@ -435,11 +435,11 @@ export function SendRotatePanel({
               <strong className="text-slate-100">One-Time Winternitz Chain (67 x 32B):</strong>{" "}
               Every spend consumes nonce{" "}
               <span className="font-mono text-emerald-300">
-                #{snapshot?.datum.nonce ?? "?"}
+                #{snapshot?.nonce ?? "?"}
               </span>{" "}
               and commits <code className="text-slate-200">next_pk_root</code> for{" "}
               <span className="font-mono text-emerald-300">
-                #{(snapshot?.datum.nonce ?? 0) + 1}
+                #{(snapshot?.nonce ?? 0) + 1}
               </span>
               .
             </li>

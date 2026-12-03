@@ -15,6 +15,7 @@ import * as bip39 from "bip39";
 export const WOTS_SIG_LENGTH = 2144;
 export const WOTS_CHAINS = 67;
 export const PQ_VERSION = 2;
+export const MULTISIG_PQ_VERSION = 3;
 
 export interface PqWalletDatumModel {
   version: number;
@@ -24,6 +25,30 @@ export interface PqWalletDatumModel {
 
 export interface DerivedWotsKey {
   nonce: number;
+  pkRootHex: string;
+}
+
+export interface CosignerStateModel {
+  pkRoot: string;
+  signerNonce: number;
+}
+
+export interface MultisigDatumModel {
+  version: number;
+  threshold: number;
+  cosigners: CosignerStateModel[];
+  txNonce: number;
+}
+
+export interface CosignerApprovalModel {
+  signerIndex: number;
+  signature: string;
+  nextPkRoot: string;
+}
+
+export interface DerivedMultisigWotsKey {
+  signerIndex: number;
+  signerNonce: number;
   pkRootHex: string;
 }
 
@@ -142,11 +167,38 @@ function foldPkRoot(pks: Uint8Array[]): Uint8Array {
 }
 
 /**
- * Verify a 2,144-byte WOTS+ signature against `expectedPkRootHex`.
+ * Derive the 16-byte per-signer isolated Multisig WOTS+ salt matching Aiken's
+ * `derive_multisig_signer_salt(nft_policy_id, signer_index, signer_nonce)`.
  */
-export function verifyWotsSignature(
+export function deriveMultisigSignerSalt(
   nftPolicyIdHex: string,
-  nonce: number,
+  signerIndex: number,
+  signerNonce: number
+): Uint8Array {
+  if (!Number.isInteger(signerIndex) || signerIndex < 0) {
+    throw new Error(`Invalid multisig signerIndex: ${signerIndex}`);
+  }
+  if (!Number.isInteger(signerNonce) || signerNonce < 0) {
+    throw new Error(`Invalid multisig signerNonce: ${signerNonce}`);
+  }
+  const policyBytes = assertHexBytes(nftPolicyIdHex, 28, "nftPolicyId");
+  const digest = blake2b(
+    concatBytes(
+      UTF8.encode("MSIG"),
+      policyBytes,
+      uint32BE(signerIndex),
+      uint32BE(signerNonce)
+    ),
+    { dkLen: 32 }
+  );
+  return digest.subarray(0, 16);
+}
+
+/**
+ * Verify a 2,144-byte WOTS+ signature against an explicit 16-byte salt and `expectedPkRootHex`.
+ */
+export function verifyWotsSignatureWithSalt(
+  salt: Uint8Array,
   msgHashHex: string,
   signatureHex: string,
   expectedPkRootHex: string
@@ -154,7 +206,6 @@ export function verifyWotsSignature(
   const msg = assertHexBytes(msgHashHex, 32, "msgHash");
   const sig = assertHexBytes(signatureHex, WOTS_SIG_LENGTH, "wotsSignature");
   const expectedRoot = assertHexBytes(expectedPkRootHex, 32, "expectedPkRoot");
-  const salt = deriveWotsTxSalt(nftPolicyIdHex, nonce);
   const steps = computeMessageSteps(msg);
 
   const pks: Uint8Array[] = [];
@@ -164,6 +215,36 @@ export function verifyWotsSignature(
   }
   const recomputed = foldPkRoot(pks);
   return bytesToHex(recomputed) === bytesToHex(expectedRoot);
+}
+
+/**
+ * Verify a 2,144-byte WOTS+ signature against `expectedPkRootHex`.
+ */
+export function verifyWotsSignature(
+  nftPolicyIdHex: string,
+  nonce: number,
+  msgHashHex: string,
+  signatureHex: string,
+  expectedPkRootHex: string
+): boolean {
+  const salt = deriveWotsTxSalt(nftPolicyIdHex, nonce);
+  return verifyWotsSignatureWithSalt(salt, msgHashHex, signatureHex, expectedPkRootHex);
+}
+
+/**
+ * Verify a Multisig cosigner's 2,144-byte WOTS+ signature under
+ * `(nftPolicyIdHex, signerIndex, signerNonce)`.
+ */
+export function verifyMultisigWotsSignature(
+  nftPolicyIdHex: string,
+  signerIndex: number,
+  signerNonce: number,
+  msgHashHex: string,
+  signatureHex: string,
+  expectedPkRootHex: string
+): boolean {
+  const salt = deriveMultisigSignerSalt(nftPolicyIdHex, signerIndex, signerNonce);
+  return verifyWotsSignatureWithSalt(salt, msgHashHex, signatureHex, expectedPkRootHex);
 }
 
 /**
@@ -256,6 +337,97 @@ export class WotsKeyManager {
     }
     throw new Error(
       `Could not recover WOTS+ nonce matching pk_root within 0..${maxScan}`
+    );
+  }
+
+  private deriveMultisigChainSecrets(
+    signerIndex: number,
+    signerNonce: number
+  ): Uint8Array[] {
+    if (!Number.isInteger(signerIndex) || signerIndex < 0) {
+      throw new Error(`Invalid multisig signerIndex: ${signerIndex}`);
+    }
+    if (!Number.isInteger(signerNonce) || signerNonce < 0) {
+      throw new Error(`Invalid multisig signerNonce: ${signerNonce}`);
+    }
+    const idxBytes = uint32BE(signerIndex);
+    const nonceBytes = uint32BE(signerNonce);
+    const prefix = UTF8.encode("MSIG_SK");
+    const secrets: Uint8Array[] = [];
+    for (let j = 0; j < WOTS_CHAINS; j += 1) {
+      secrets.push(
+        blake2b(
+          concatBytes(prefix, this.masterSeed, idxBytes, nonceBytes, Uint8Array.of(j)),
+          { dkLen: 32 }
+        )
+      );
+    }
+    return secrets;
+  }
+
+  /**
+   * Compute a Multisig cosigner's 32-byte `pk_root` at `(nftPolicyIdHex, signerIndex, signerNonce)`.
+   */
+  deriveMultisigKey(
+    nftPolicyIdHex: string,
+    signerIndex: number,
+    signerNonce: number
+  ): DerivedMultisigWotsKey {
+    const salt = deriveMultisigSignerSalt(nftPolicyIdHex, signerIndex, signerNonce);
+    const secrets = this.deriveMultisigChainSecrets(signerIndex, signerNonce);
+    const pks = secrets.map((sk, j) => advanceChain(salt, j, 0, 15, sk));
+    return {
+      signerIndex,
+      signerNonce,
+      pkRootHex: bytesToHex(foldPkRoot(pks)),
+    };
+  }
+
+  /**
+   * Sign a 32-byte digest as multisig cosigner `(signerIndex, signerNonce)`.
+   */
+  signMultisigDigest(
+    nftPolicyIdHex: string,
+    signerIndex: number,
+    signerNonce: number,
+    msgHashHex: string
+  ): string {
+    const msg = assertHexBytes(msgHashHex, 32, "msgHash");
+    const salt = deriveMultisigSignerSalt(nftPolicyIdHex, signerIndex, signerNonce);
+    const secrets = this.deriveMultisigChainSecrets(signerIndex, signerNonce);
+    const steps = computeMessageSteps(msg);
+
+    const sigParts = secrets.map((sk, j) =>
+      advanceChain(salt, j, 0, steps[j]!, sk)
+    );
+    return bytesToHex(concatBytes(...sigParts));
+  }
+
+  /**
+   * Zero-state Multisig cosigner recovery: find which cosigner slot matches this seed.
+   */
+  findMultisigCosignerState(
+    nftPolicyIdHex: string,
+    cosigners: CosignerStateModel[],
+    maxScan = 250
+  ): DerivedMultisigWotsKey {
+    for (let idx = 0; idx < cosigners.length; idx += 1) {
+      const slot = cosigners[idx]!;
+      const normalized = bytesToHex(
+        assertHexBytes(slot.pkRoot, 32, `cosigner[${idx}].pkRoot`)
+      );
+      if (Number.isInteger(slot.signerNonce) && slot.signerNonce >= 0) {
+        const fast = this.deriveMultisigKey(nftPolicyIdHex, idx, slot.signerNonce);
+        if (fast.pkRootHex === normalized) return fast;
+      }
+      for (let n = 0; n <= maxScan; n += 1) {
+        if (n === slot.signerNonce) continue;
+        const candidate = this.deriveMultisigKey(nftPolicyIdHex, idx, n);
+        if (candidate.pkRootHex === normalized) return candidate;
+      }
+    }
+    throw new Error(
+      `Seed did not match any cosigner pk_root in this Multisig Vault within 0..${maxScan}`
     );
   }
 }
@@ -621,4 +793,105 @@ export function encodePqMigrateRedeemer(
     wotsSignatureHex.toLowerCase(),
     targetScriptHashHex.toLowerCase(),
   ]);
+}
+
+export function encodeMultisigDatum(datum: MultisigDatumModel): Data {
+  return mConStr0([
+    datum.version,
+    datum.threshold,
+    datum.cosigners.map((c) => mConStr0([c.pkRoot.toLowerCase(), c.signerNonce])),
+    datum.txNonce,
+  ]);
+}
+
+export function decodeMultisigDatum(plutusDataCborHex: string): MultisigDatumModel {
+  const decoded = deserializeDatum<{
+    constructor: number;
+    fields: Array<{
+      int?: number | bigint;
+      list?: Array<{
+        constructor: number;
+        fields: Array<{ bytes?: string; int?: number | bigint }>;
+      }>;
+    }>;
+  }>(plutusDataCborHex);
+
+  if (
+    !decoded ||
+    Number(decoded.constructor) !== 0 ||
+    !Array.isArray(decoded.fields) ||
+    decoded.fields.length !== 4
+  ) {
+    throw new Error(
+      "Invalid MultisigDatum structure: expected Constr 0 with 4 fields"
+    );
+  }
+
+  const [versionField, thresholdField, cosignersField, txNonceField] =
+    decoded.fields;
+  if (
+    versionField?.int === undefined ||
+    thresholdField?.int === undefined ||
+    !Array.isArray(cosignersField?.list) ||
+    txNonceField?.int === undefined
+  ) {
+    throw new Error("Invalid MultisigDatum field types");
+  }
+
+  const cosigners: CosignerStateModel[] = cosignersField.list.map((entry, idx) => {
+    if (
+      !entry ||
+      Number(entry.constructor) !== 0 ||
+      !Array.isArray(entry.fields) ||
+      entry.fields.length !== 2
+    ) {
+      throw new Error(`Invalid CosignerState at index ${idx}`);
+    }
+    const [pkField, nonceField] = entry.fields;
+    if (typeof pkField?.bytes !== "string" || nonceField?.int === undefined) {
+      throw new Error(`Invalid CosignerState fields at index ${idx}`);
+    }
+    const pkRoot = pkField.bytes.toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pkRoot)) {
+      throw new Error(`Invalid pk_root hex length at cosigner[${idx}]`);
+    }
+    return { pkRoot, signerNonce: Number(nonceField.int) };
+  });
+
+  return {
+    version: Number(versionField.int),
+    threshold: Number(thresholdField.int),
+    cosigners,
+    txNonce: Number(txNonceField.int),
+  };
+}
+
+function encodeCosignerApproval(app: CosignerApprovalModel): Data {
+  return mConStr0([
+    app.signerIndex,
+    app.signature.toLowerCase(),
+    app.nextPkRoot.toLowerCase(),
+  ]);
+}
+
+export function encodeMultisigSpendAndRotateRedeemer(
+  approvals: CosignerApprovalModel[]
+): Data {
+  const sorted = [...approvals].sort((a, b) => a.signerIndex - b.signerIndex);
+  return mConStr0([sorted.map(encodeCosignerApproval)]);
+}
+
+export function encodeMultisigCloseRedeemer(
+  approvals: CosignerApprovalModel[]
+): Data {
+  const sorted = [...approvals].sort((a, b) => a.signerIndex - b.signerIndex);
+  return mConStr1([sorted.map(encodeCosignerApproval)]);
+}
+
+export function encodeMultisigMigrateRedeemer(
+  approvals: CosignerApprovalModel[],
+  targetScriptHashHex: string
+): Data {
+  const sorted = [...approvals].sort((a, b) => a.signerIndex - b.signerIndex);
+  return mConStr2([sorted.map(encodeCosignerApproval), targetScriptHashHex.toLowerCase()]);
 }

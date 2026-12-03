@@ -7,4 +7,5 @@ export * from "./evaluator.js";
 export * from "./wallet.js";
 export * from "./wots.js";
 export * from "./pq-wallet.js";
+export * from "./multisig-pq-wallet.js";
 export * from "./mock-provider.js";

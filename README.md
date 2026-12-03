@@ -1,6 +1,6 @@
 # cardano-prerot-scw
 
-**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), an on-chain **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`) with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), a hardened backend proxy (`server/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
+**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), single-sig **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`), **On-Chain M-of-N Post-Quantum Multisig (`wallet_multisig_pq.ak`, `2-of-3` / `3-of-5`)** with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), a hardened backend proxy (`server/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
 
 **Stack:** Aiken `v1.1.23` (Plutus V3) · TypeScript / Mesh SDK `v1.9.2` · Scalus Local Plutus V3 VM · React `19` / Vite `6` · Node Proxy (`server/`)  
 **License:** [`Apache-2.0`](./LICENSE) · **Status:** Preprod Verified · Unaudited Research / Reference Implementation
@@ -12,6 +12,7 @@
 - [3-Tier Quantum Defense Model](#3-tier-quantum-defense-model)
 - [Architecture Overview](#architecture-overview)
   - [Phase 4 WOTS+ Post-Quantum Design](#phase-4-wots-post-quantum-design-onchainlibprerotwotsak--validatorswallet_pqak)
+  - [On-Chain Multisig WOTS+ (2-of-3 / 3-of-5)](#on-chain-multisig-wots-2-of-3--3-of-5-onchainvalidatorswallet_multisig_pqak)
   - [Conway Staking & Auto-Compounding Rewards](#conway-staking--auto-compounding-rewards)
   - [Web dApp Security, CSP/SRI & Multi-Provider Model (`web/` & `server/`)](#web-dapp-security-cspsri--multi-provider-model-web--server)
 - [Project Structure](#project-structure)
@@ -43,7 +44,7 @@
 | --- | --- | --- | --- |
 | **1. Public Pre-Rotation (`wallet.ak`)** | Thread NFT + `blake2b_256(vkh)` + `withdraw-zero` | Keys at rest are never exposed on-chain; each spend enforces forward rotation (`nonce + 1`) | ~20s public mempool window during spend |
 | **2. Private SPO Mempool (`PrivateRelaySubmitter`)** | Direct CBOR/Ogmios submission + local Scalus eval + `invalidHereafter` TTL | Eliminates public ~20s mempool exposure without L1 changes | Relies on chosen SPO/conortium relay; latency scales with SPO stake |
-| **3. Post-Quantum On-Chain (`wallet_pq.ak`)** | WOTS+ over Blake2b-256 (`n=32, w=16`, 67 chains) + hardened `compute_tx_sig_hash` | Eliminates Ed25519 completely & prevents TTL/withdrawal/certificate malleability (immune to mempool & short-reorg quantum attacks) | 2,144-byte sig in `withdraw` redeemer (`~2.7M–3.3M mem` / `~0.89B–1.15B cpu`, `0.58–0.62 tADA` total tx fee) |
+| **3. Post-Quantum On-Chain (`wallet_pq.ak` & `wallet_multisig_pq.ak`)** | WOTS+ over Blake2b-256 (`n=32, w=16`, 67 chains) + hardened `compute_tx_sig_hash` + `O(N)` selective M-of-N quorums | Eliminates Ed25519 completely & prevents TTL/withdrawal/certificate malleability (immune to mempool & short-reorg quantum attacks) | 2,144-byte sig per signer (`0.58–0.62 tADA` single-sig; `0.98 tADA` for `2-of-3` multisig on Preprod) |
 
 ---
 
@@ -58,7 +59,8 @@
 │  • 1x Thread NFT (SCW_STATE) │  • Any ADA / native tokens sent by    │
 │  • InlineDatum:              │    anyone (NoDatum / arbitrary datum) │
 │      WalletDatum (v1) or     │  • Spend handler checks:              │
-│      PqWalletDatum (v2)      │    Script(own_hash) in tx.withdrawals │
+│      PqWalletDatum (v2) or   │    Script(own_hash) in tx.withdrawals │
+│      MultisigDatum (v3 M/N)  │                                       │
 └──────────────┬───────────────┴──────────────────┬────────────────────┘
                │                                  │
                └──────────────┬───────────────────┘
@@ -66,7 +68,8 @@
          withdraw-zero (reward >= 0) runs ONCE per tx
      • v1 (wallet.ak): blake2b_256(revealed_vkh) + extra_signatories
      • v2 (wallet_pq.ak): WOTS+ verify over compute_tx_sig_hash(tx)
-     • Enforces Thread NFT returns to same address with nonce + 1
+     • v3 (wallet_multisig_pq.ak): M-of-N selective WOTS+ + O(N) quorum
+     • Enforces Thread NFT returns to same address with incremented nonce
 ```
 
 ### Phase 4 WOTS+ Post-Quantum Design (`onchain/lib/prerot/wots.ak` & `validators/wallet_pq.ak`)
@@ -75,6 +78,15 @@
 - **Per-tx Salt**: `derive_tx_salt(nft_policy_id, nonce)` = 16-byte prefix of `blake2b_256(nft_policy_id || uint32BE(nonce))`.
 - **Cycle-Free Hardened Signing Digest (`compute_tx_sig_hash`)**: Computed strictly over `(nft_policy_id, nonce, fee, sorted inputs, outputs, sorted mint, validity_range, sorted withdrawals, certificates)` — avoiding the circular dependency between `redeemer` and `script_data_hash` while eliminating malleability on TTL slots, stake withdrawals, or certificates. The off-chain `PqPreRotWallet` runs a deterministic 2-pass build (2,144-byte zero placeholder -> sign exact digest -> rebuild with real signature & verify digest invariance) combined with `createFixedBudgetEvaluator` and automatic Scalus `ExUnits` tightening (`~1.15x` safety margin), cutting live WOTS+ fees by **71.3%** (`2.060554 tADA` -> `0.591871 tADA`).
 - **Zero Ed25519 Wallet Keys**: `wallet_pq.ak` requires **0** `extra_signatories` from the wallet itself.
+
+### On-Chain Multisig WOTS+ (2-of-3 / 3-of-5) (`onchain/validators/wallet_multisig_pq.ak`)
+
+- **Selective Per-Signer Key Rotation (`v3`)**: Stores `MultisigDatum { threshold, cosigners: List<CosignerState>, tx_nonce }` on the `State UTxO`, where each cosigner maintains an independent `(pk_root, signer_nonce)`. Only the $M$ participating cosigners verify and rotate (`signer_nonce + 1`); non-participating cosigners keep their `pk_root` untouched.
+- **Isolated Per-Signer WOTS+ Salt & $O(N)$ Quorum Check**: Derives each cosigner's salt via `derive_multisig_signer_salt(nft_policy_id, signer_index, signer_nonce)` so two cosigners never collide on WOTS+ masks, and traverses `approvals` alongside `datum.cosigners` in one $O(N)$ pass enforcing strictly increasing `prev_index < signer_index` (zero quadratic loops or duplicate-signer exploits).
+- **Portable 2-Stage `.pqtx` Coordination (`offchain/src/multisig-pq-wallet.ts`)**:
+  1. **Stage 1 (Commit + Deterministic Fee Pinning)**: The initiator builds a proposal (`Spend`, `Delegate`, `ClaimRewards`, `Close`), attaches cosigner `next_pk_root` commitments (via `commitNextKey`), and freezes the unsigned transaction CBOR with a pinned `+2,500` lovelace `setFee` margin (`freezeProposal`) and `computeMultisigRewardBudget(M)`.
+  2. **Stage 2 (Parallel WOTS+ Sign + Invariant Assemble)**: Any $M$ cosigners sign the exact pinned digest in parallel (`signProposal`, exporting/merging portable `.pqtx` JSON envelopes) before the final submitter executes `assembleAndSubmit`, running a full local Scalus Plutus V3 preflight and tolerating distinct CIP-30 collateral owners without altering the WOTS+ signing hash.
+- **Atomic Upgrade (`v2 -> v3`)**: Single-sig `wallet_pq` vaults can migrate balance, Thread NFT, and custody directly into an M-of-N `wallet_multisig_pq` safe in one atomic transaction (`PqPreRotWallet.migrateWallet` / `MultisigPqWallet.migrateFromSingleSig`).
 
 ### Conway Staking & Auto-Compounding Rewards
 
@@ -113,6 +125,7 @@ cardano-prerot-scw/
 │       ├── thread_nft.ak           # One-shot Thread NFT policy + 7 unit tests
 │       ├── wallet.ak               # v1 Ed25519 pre-rotation SCW + 22 unit tests
 │       ├── wallet_pq.ak            # v2 WOTS+ post-quantum SCW + 8 unit tests (incl. TTL/withdrawal/cert tamper)
+│       ├── wallet_multisig_pq.ak   # v3 M-of-N selective WOTS+ multisig SCW + 8 unit tests
 │       └── ref_lock.ak             # Always-fail Reference Script lock + 1 unit test
 ├── offchain/
 │   ├── package.json                # ESM TypeScript library (@meshsdk/core v1.9.2)
@@ -120,7 +133,7 @@ cardano-prerot-scw/
 │   ├── src/
 │   │   ├── types.ts                # Core interfaces, FundingWallet & config models
 │   │   ├── crypto.ts               # blake2b_256 digest & PreRotKeyManager (Ed25519 HD)
-│   │   ├── wots.ts                 # WotsKeyManager, computeTxSigHashFromCbor, PQ codecs
+│   │   ├── wots.ts                 # WotsKeyManager, computeTxSigHashFromCbor, PQ & Multisig codecs
 │   │   ├── datum.ts                # v1 datum/redeemer Mesh encoders & CBOR decoders
 │   │   ├── blueprint.ts            # CIP-57 parameterization (Node loader + core helpers)
 │   │   ├── blueprint-core.ts       # Browser-safe script derivation using BUNDLED_BLUEPRINT
@@ -128,7 +141,8 @@ cardano-prerot-scw/
 │   │   ├── funding.ts              # CIP-30 BrowserWallet & MeshWallet collateral/submit helpers
 │   │   ├── evaluator.ts            # Browser-safe local Scalus Plutus V3 evaluator
 │   │   ├── wallet.ts               # PreRotWallet (v1 + Migrate + Reference Script)
-│   │   ├── pq-wallet.ts            # PqPreRotWallet (v2 WOTS+ initVault + 2-pass spend/close)
+│   │   ├── pq-wallet.ts            # PqPreRotWallet (v2 WOTS+ initVault, migrateWallet & 2-pass spend/close)
+│   │   ├── multisig-pq-wallet.ts   # MultisigPqWallet (v3 M-of-N .pqtx 2-stage coordinator + recovery)
 │   │   ├── private-submitter.ts    # PrivateRelaySubmitter (Node HTTP/HTTPS + mTLS)
 │   │   ├── mock-provider.ts        # In-memory provider for offline tests
 │   │   ├── index.ts                # Node + full exports (`@cardano-prerot/scw-offchain`)
@@ -139,7 +153,8 @@ cardano-prerot-scw/
 │   │   ├── blueprint.test.ts       # Script hashes vs plutus.json & address formats
 │   │   ├── wallet.test.ts          # v1 Scalus evaluation (init, rotate, ref script, close, migrate)
 │   │   ├── private-submitter.test.ts # Private SPO HTTP/Ogmios failover, TTL, local eval
-│   │   └── wots.test.ts            # WOTS+ tamper tests, initVault & v2 Scalus VM evaluation
+│   │   ├── wots.test.ts            # WOTS+ tamper tests, initVault & v2 Scalus VM evaluation
+│   │   └── multisig.test.ts        # 2-of-3 & 3-of-5 Scalus tests, .pqtx coordinator, recovery & v2->v3 migrate
 │   └── scripts/
 │       ├── sync-blueprint.mjs         # Syncs onchain/plutus.json -> src/bundled-blueprint.ts
 │       ├── deploy-ref-script.ts       # Phase 3: publish Reference Script on Preprod
@@ -147,7 +162,8 @@ cardano-prerot-scw/
 │       ├── e2e-preprod-batch-close.ts # Phase 3: multi-asset 8-UTxO batching + Close
 │       ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
 │       ├── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
-│       └── e2e-preprod-pq-staking.ts  # Phase 4: 1-tx initVault + SPO & Conway DRep delegation
+│       ├── e2e-preprod-pq-staking.ts  # Phase 4: 1-tx initVault + SPO & Conway DRep delegation
+│       └── e2e-preprod-multisig.ts    # Phase B: live Preprod 2-of-3 Multisig, cross-rotation, recovery & close
 ├── server/                         # Hardened API proxy & static asset server (optional)
 │   ├── package.json                # Node HTTP/HTTPS proxy + Vitest suite
 │   ├── .env.example                # Proxy, rate-limit, CORS/CSP & Private SPO Relay config
@@ -170,8 +186,9 @@ cardano-prerot-scw/
         │   └── cardano.ts          # CIP-30 collateral precheck, Vault inspection & error formatting
         └── components/
             ├── Header.tsx          # Network indicator, CIP-30 wallet & multi-provider Settings modal
-            ├── VaultDashboard.tsx  # Live balance, UTxOs, on-chain nonce & Thread NFT status
+            ├── VaultDashboard.tsx  # Live balance, UTxOs, on-chain nonce, Cosigners & Thread NFT status
             ├── SendRotatePanel.tsx # WOTS+ spend & key rotation with PendingNonceLock
+            ├── MultisigPanel.tsx   # Create/Recover/Migrate (2-of-3 / 3-of-5) & .pqtx 2-stage Co-Sign Queue
             ├── StakingPanel.tsx    # Conway SPO pool selector, AlwaysAbstain DRep & reward claiming
             └── CreateRecoverClosePanel.tsx # 1-tx Vault creation, zero-state seed recovery & PqClose
 ```
@@ -192,7 +209,7 @@ cardano-prerot-scw/
 
 ```bash
 cd onchain
-aiken check   # Runs 38 Plutus V3 property/unit tests
+aiken check   # Runs 46 Plutus V3 property/unit tests
 aiken build   # Emits onchain/plutus.json (CIP-57 blueprint)
 ```
 
@@ -204,7 +221,7 @@ pnpm install
 pnpm run sync:blueprint # Syncs onchain/plutus.json -> src/bundled-blueprint.ts
 pnpm run typecheck
 pnpm run build
-pnpm test               # Runs 21 Vitest + local Scalus Plutus V3 tests
+pnpm test               # Runs 25 Vitest + local Scalus Plutus V3 tests
 ```
 
 > **Important:** Whenever you change any validator under `onchain/`, always run `aiken build` followed by `pnpm run sync:blueprint` in `offchain/` so both Node and browser (`@cardano-prerot/scw-offchain/browser`) entrypoints pick up the updated `BUNDLED_BLUEPRINT`.
@@ -351,10 +368,10 @@ await pqWallet.claimRewards(undefined, { invalidHereafter: tip + 600 }); // auto
 Run the complete local verification suite with no network dependency:
 
 ```bash
-# 1. Aiken validator tests (38/38 checks, 0 warnings)
+# 1. Aiken validator tests (46/46 checks, 0 warnings)
 cd onchain && aiken check
 
-# 2. TypeScript SDK + Scalus Plutus V3 evaluator tests (6 test files, 21/21 tests)
+# 2. TypeScript SDK + Scalus Plutus V3 evaluator tests (7 test files, 25/25 tests)
 cd ../offchain && pnpm run typecheck && pnpm run build && pnpm test
 
 # 3. Hardened Backend Proxy tests (5/5 Vitest tests)
@@ -365,8 +382,8 @@ cd ../web && pnpm run typecheck && pnpm run build:reproducible
 ```
 
 What each suite verifies:
-- **`onchain/` (`38` Aiken checks)**: `thread_nft` (7), `wallet` (22), `wallet_pq` (8, including TTL/withdrawal/certificate tamper rejection), `ref_lock` (1).
-- **`offchain/` (`21` Vitest + Scalus tests)**: `crypto.test.ts` (Blake2b-256 golden match & HD derivation), `datum.test.ts` (CBOR round-trips), `blueprint.test.ts` (parameterized hashes & addresses), `wallet.test.ts` (v1 Scalus VM eval), `private-submitter.test.ts` (failover, TTL, zero-leak eval), `wots.test.ts` (WOTS+ tamper checks, 1-tx `initVault`, Conway delegation, and `claimRewards` with simulated `amount > 0` in Scalus).
+- **`onchain/` (`46` Aiken checks)**: `thread_nft` (7), `wallet` (22), `wallet_pq` (8, including TTL/withdrawal/certificate tamper rejection), `wallet_multisig_pq` (8, including M-of-N selective rotation, `O(N)` duplicate-signer rejection, and Conway publish checks), `ref_lock` (1).
+- **`offchain/` (`25` Vitest + Scalus tests)**: `crypto.test.ts` (Blake2b-256 golden match & HD derivation), `datum.test.ts` (CBOR round-trips), `blueprint.test.ts` (parameterized hashes & addresses), `wallet.test.ts` (v1 Scalus VM eval), `private-submitter.test.ts` (failover, TTL, zero-leak eval), `wots.test.ts` (WOTS+ tamper checks, 1-tx `initVault`, Conway delegation, and `claimRewards` with simulated `amount > 0` in Scalus), `multisig.test.ts` (salt isolation, `2-of-3` & `3-of-5` Scalus VM evaluation, `.pqtx` 2-stage coordination invariant across distinct collateral owners, zero-state cosigner recovery, Conway delegation, and `v2 -> v3` migration).
 - **`server/` (`5` Vitest tests)**: strict CSP & security headers, `/api/health` zero-secret reporting, allowlisted `/api/blockfrost/*` & `/api/koios/*` proxying (`403` on disallowed routes), `/api/relay/submit` via `PrivateRelaySubmitter`, and `429` sliding-window rate limits.
 - **`web/` (`build:reproducible`)**: dual clean builds with identical SHA-256 hashes (`dist/build-manifest.json`), verified `sha384-...` SRI tags, and strict CSP meta tag.
 
@@ -384,6 +401,7 @@ Before running any Preprod script:
 | `pnpm run preprod:e2e-pq` | Phase 4: `wallet_pq` setup, atomic `Migrate` (`v1 -> v2`), 2x live WOTS+ spends, recovery | Writes local `wallet-pq-config.json` |
 | `pnpm run preprod:e2e-pq-hardened` | Phase 4: hardened WOTS+ with `invalidHereafter` TTL, tightened `ExUnits` & `PqClose` | Burns Thread NFT & sweeps tADA back |
 | `pnpm run preprod:e2e-pq-staking` | Phase 4: 1-tx `initVault`, live SPO + `AlwaysAbstain` DRep delegation, `PqClose` | Verifies pool/DRep on Blockfrost & sweeps back |
+| `pnpm run preprod:e2e-multisig` | Phase B: 1-tx `2-of-3` deploy, `#0+#2` then `#1+#2` cross-rotation, zero-state recovery & `MultisigClose` | Burns Thread NFT & sweeps tADA back (`0` holders) |
 
 ### Web dApp QA Checklist
 
@@ -397,9 +415,10 @@ When modifying components under `web/`, validate the following flows on `http://
 
 ## Live Cardano Preprod Verification
 
-- **Singleton Thread NFT Policy**: `910fdb30ddc0373233281df50279369efe15a56bff1003d6cdc1245c`
+- **Singleton Thread NFT Policy (v1/v2)**: `910fdb30ddc0373233281df50279369efe15a56bff1003d6cdc1245c`
 - **v1 Ed25519 SCW**: `addr_test1xqq839pnc2haf9s046e8em6j0vw76x9d24c76twmjnmqzwqq0z2r8s406jtqlt4j0nh4y7caa5v264t3a5kah98kqyuqghjr5v`
 - **v2 WOTS+ PQ SCW**: `addr_test1xpklsdl600ryhrxq7t0a83v6f459mg03qvay06n4dhh607tdlqml577xfwxvpukl60ze5ntgtkslzqe6gl482m005lusalxu6m`
+- **v3 Multisig `2-of-3` Policy & Safe**: Policy `1e16ffa44de6668c5fd98939ea07a89ee9da46fd4b4def604a3c659a` (`addr_test1xz2lpe926uedt78nytl3fgq9dk4lc68s3jux8wxz6ezfd0u47rj244ej6hu0xghlzjsq2mdtl350pr9cvwuv94jyj6lszcxhe4`)
 
 | Phase | Action | Confirmed Preprod Tx Hash |
 | --- | --- | --- |
@@ -426,8 +445,12 @@ When modifying components under `web/`, validate the following flows on `http://
 | **4 (Staking)** | `initVault()` 1-tx Safe deploy (Thread NFT `96b21b19...`) | `842e6fe890eec799ce42daa09fabcf8584bdc2f54a9a2e663969b4a8c450a301` |
 | **4 (Staking)** | `delegateStake()` (SPO `pool1wn6a6f23...` + `AlwaysAbstain` DRep) | `14c065ac5095499f592288608932406067ba79528d5029a25dd7fa34880e9cf4` |
 | **4 (Staking)** | `PqClose` cleanup (`0` Thread NFT holders) | `cbdb1f62324286cd76ef1011fbabe1760ce232d02925217917be2141bec522f2` |
+| **B (Multisig 2/3)** | `initMultisigVault()` 1-tx Safe deploy (Thread NFT `1e16ffa4...`) | `00d5c710d301ce1cec848f7711a7c3cbe2eb3d838e368222eae397ada1ecb32f` |
+| **B (Multisig 2/3)** | `Spend #1 (#0+#2)` (`tx_nonce 0 -> 1`, `signer_nonces=[1,0,1]`) | `254d63bb6c136710f418b61ba9e6e2e9d4779caf73ac5a1550f5e9ea9eaa4563` |
+| **B (Multisig 2/3)** | `Spend #2 (#1+#2)` cross-rotation (`[1,1,2]` + zero-state recovery) | `69d69e4caf4e88538aa34261d0d62681eb0dc9ccea7e67a7bee202e7240cc61d` |
+| **B (Multisig 2/3)** | `MultisigClose (#0+#1)` (burn NFT + sweep funds, `0` holders) | `2c5f35f93910b717ca145e3e8b197b3c162f4c753e009ea094852164f7538175` |
 
-### Benchmarks on Live Preprod (Reference Script)
+### Benchmarks on Live Preprod & Local Scalus VM
 
 | Scenario | Script Purposes & Budgets | Tx Size | Fee (tADA) | Outcome |
 | --- | --- | --- | --- | --- |
@@ -440,16 +463,20 @@ When modifying components under `web/`, validate the following flows on `http://
 | **v2 WOTS+ `initVault` (1-Tx Deploy)** | `1` mint + `1` cert + RefScript output | `7,808 B` | `0.503008` | Full PQ Vault + stake reg + RefScript in 1 tx |
 | **v2 WOTS+ `delegateStake` (SPO + DRep)** | `2` spend (`42,846 mem`) + `2` cert (`30,479 mem`) + `1` reward (`3,032,009 mem`) | `3,085 B` | `0.600729` | Active SPO `pool1wn6a6f23...` + `drep_always_abstain` verified in Blockfrost |
 | **v2 WOTS+ Hardened `PqClose` (TTL)** | `2` spend + `1` mint (`32,233 mem`) + `1` reward (`2,712,180 mem / 888.65M cpu`) | `3,244 B` | `0.578257` | Thread NFT burned, `0` holders, full Vault sweep |
+| **v3 Multisig `2-of-3` `initMultisigVault` (Preprod)** | `1` mint + `1` cert + RefScript output | `9,193 B` | `0.563931` | Full `2-of-3` Multisig Vault + stake reg + RefScript in 1 tx |
+| **v3 Multisig `2-of-3` `Spend #1 (#0+#2)` (Preprod)** | `2` spend + `1` reward (`4,972,812 mem / 1.64B cpu`) | `5,360 B` | `0.975287` | Rotates `#0+#2` only (`signer_nonces=[1,0,1]`) via RefScript |
+| **v3 Multisig `2-of-3` `Spend #2 (#1+#2)` (Preprod)** | `2` spend + `1` reward (`4,785,432 mem / 1.58B cpu`) | `5,360 B` | `0.975287` | Cross-rotation (`[1,1,2]`) + zero-state recovery (`#0:n1,#1:n1,#2:n2`) |
+| **v3 Multisig `2-of-3` `MultisigClose` (Preprod)** | `2` spend + `1` mint + `1` cert + `1` reward (`#0+#1`) | `5,475 B` | `0.995420` | Thread NFT burned, `0` holders, full sweep back |
+| **v3 Multisig `3-of-5` Spend (Local Scalus VM, inline)** | `2` spend + `1` reward (`7,242,768 mem / 2.39B cpu`) | `11,490 B` | `1.423466` | Measured in `multisig.test.ts` without RefScript (safe headroom under Cardano limits) |
 
 ---
 
 ## Roadmap & Ideas for Contributors
 
-- **UI Private Relay Toggle**: Expose `PrivateRelaySubmitter` inside `web/` so users can switch between public mempool and trusted SPO mTLS relays.
+- **Hardware / Air-Gapped `.pqtx` QR Signing**: Add animated QR / UR transport for Stage 2 `.pqtx` co-signing envelopes across offline signing devices.
 - **Passkey / WebAuthn PRF Keystore**: Wrap the client-side `AES-256-GCM` WOTS+ seed key using WebAuthn PRF hardware-backed keys alongside passphrase encryption.
 - **Stateful XMSS / Merkle Trees & Stateless PQC**: Evaluate Merkle-authenticated WOTS+ batch commitments or stateless `SLH-DSA` / future Cardano Plutus builtins to remove strict sequential nonce locking where needed.
-- **Multi-Sig PQ Quorums**: Extend `PqWalletDatum` and `wallet_pq.ak` to support M-of-N post-quantum threshold policies.
-- **CIP Standardization**: Draft a Cardano Improvement Proposal (CIP) for standardized post-quantum SCW state datums, `compute_tx_sig_hash`, and wallet discovery.
+- **CIP Standardization**: Draft a Cardano Improvement Proposal (CIP) for standardized post-quantum SCW state datums, `compute_tx_sig_hash`, `.pqtx` multisig envelopes, and wallet discovery.
 - **Independent Security Audit**: Formal third-party review of Aiken validators, CBOR canonicalization parity, and key-derivation code prior to any Mainnet deployment.
 
 ---

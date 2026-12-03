@@ -296,7 +296,7 @@ export function CreateRecoverClosePanel({
       const res = await pqWallet.closeWallet(dest, nftScript, {
         invalidHereafter,
       });
-      const usedNonce = snapshot?.datum.nonce ?? 0;
+      const usedNonce = snapshot?.nonce ?? 0;
       onTxSubmitted(
         res.txHash!,
         "PQ Vault closed: Thread NFT burned & full balance swept",

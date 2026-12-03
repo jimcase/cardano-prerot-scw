@@ -13,6 +13,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import { Header } from "./components/Header";
@@ -20,6 +21,7 @@ import { VaultDashboard } from "./components/VaultDashboard";
 import { SendRotatePanel } from "./components/SendRotatePanel";
 import { StakingPanel } from "./components/StakingPanel";
 import { CreateRecoverClosePanel } from "./components/CreateRecoverClosePanel";
+import { MultisigPanel } from "./components/MultisigPanel";
 import {
   DEMO_PREPROD_VAULT_RECORD,
   cardanoscanTxUrl,
@@ -53,7 +55,7 @@ import {
   type StoredVaultRecord,
 } from "./lib/keystore";
 
-type MainTab = "overview" | "send" | "staking" | "manage";
+type MainTab = "overview" | "send" | "staking" | "multisig" | "manage";
 
 export function App() {
   const [providerConfig, setProviderConfig] = useState<ProviderConfig>(() =>
@@ -159,14 +161,14 @@ export function App() {
     try {
       const provider = createChainProvider(providerConfig);
       const [data, staking] = await Promise.all([
-        inspectVaultOnChain(provider, activeVault.config),
+        inspectVaultOnChain(provider, activeVault.config, activeVault.vaultType),
         fetchVaultStakingInfo(providerConfig, activeVault.config.rewardAddress),
       ]);
       setSnapshot(data);
       setStakingInfo(staking);
 
       const lock = loadPendingLock(activeVault.config.nftPolicyId);
-      if (lock && data.datum.nonce > lock.lockedNonce) {
+      if (lock && data.nonce > lock.lockedNonce) {
         clearPendingLock(activeVault.config.nftPolicyId);
         setPendingLock(null);
       }
@@ -476,6 +478,18 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab("multisig")}
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
+                activeTab === "multisig"
+                  ? "bg-slate-800 text-cyan-300"
+                  : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              Multisig Co-Sign
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab("manage")}
               className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
                 activeTab === "manage"
@@ -525,13 +539,27 @@ export function App() {
           <StakingPanel
             vault={activeVault}
             stakingInfo={stakingInfo}
-            currentNonce={snapshot?.datum.nonce ?? null}
+            currentNonce={snapshot?.nonce ?? null}
             pendingLock={pendingLock}
             collateralStatus={collateralStatus}
             providerConfig={providerConfig}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onRefreshStaking={refreshVaultState}
+            onTxSubmitted={handleTxSubmitted}
+          />
+        )}
+
+        {activeTab === "multisig" && (
+          <MultisigPanel
+            activeVault={activeVault}
+            snapshot={snapshot}
+            pendingLock={pendingLock}
+            collateralStatus={collateralStatus}
+            providerConfig={providerConfig}
+            cip30Wallet={cip30Wallet}
+            cip30Address={cip30Address}
+            onVaultCreatedOrRecovered={handleVaultCreatedOrRecovered}
             onTxSubmitted={handleTxSubmitted}
           />
         )}
