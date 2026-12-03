@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils";
 import {
   deserializeDatum,
   mConStr0,
@@ -8,10 +9,9 @@ import {
 import type { WalletDatumModel } from "./types.js";
 
 export const STATE_TOKEN_NAME_UTF8 = "SCW_STATE";
-export const STATE_TOKEN_NAME_HEX = Buffer.from(
-  STATE_TOKEN_NAME_UTF8,
-  "utf8"
-).toString("hex"); // "5343575f5354415445"
+export const STATE_TOKEN_NAME_HEX = bytesToHex(
+  new TextEncoder().encode(STATE_TOKEN_NAME_UTF8)
+); // "5343575f5354415445"
 export const CURRENT_VERSION = 1;
 
 /**

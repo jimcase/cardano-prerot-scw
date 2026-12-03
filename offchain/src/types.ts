@@ -4,10 +4,18 @@ import type {
   IEvaluator,
   IFetcher,
   ISubmitter,
-  MeshWallet,
   Network,
   UTxO,
 } from "@meshsdk/core";
+
+/** Minimal CIP-30 / MeshWallet interface used for funding, collateral, and optional submission. */
+export interface FundingWallet {
+  getUtxos(): Promise<UTxO[]>;
+  getChangeAddress(): Promise<string>;
+  signTx(unsignedTx: string, partialSign?: boolean): Promise<string>;
+  getCollateral?(): Promise<UTxO[]>;
+  submitTx?(signedTx: string): Promise<string>;
+}
 
 export type NetworkName = "preprod" | "preview" | "mainnet";
 
@@ -84,13 +92,13 @@ export interface PreRotWalletOptions {
   /** Run Plutus script evaluation 100% locally via Scalus to avoid leaking tx bodies before private submit. */
   useLocalEvaluator?: boolean;
   network?: Network;
-  fundingWallet?: MeshWallet;
+  fundingWallet?: FundingWallet;
   defaultExUnits?: Budget;
   submit?: boolean;
 }
 
 export interface TxActionOptions {
-  fundingWallet?: MeshWallet;
+  fundingWallet?: FundingWallet;
   collateralUtxo?: UTxO;
   feeUtxos?: UTxO[];
   changeAddress?: string;

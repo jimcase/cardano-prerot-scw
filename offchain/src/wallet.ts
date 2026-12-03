@@ -7,12 +7,18 @@ import {
   type IEvaluator,
   type IFetcher,
   type ISubmitter,
-  type MeshWallet,
   type UTxO,
 } from "@meshsdk/core";
-import { deriveWalletScripts, getRefLockScript, loadBlueprint } from "./blueprint.js";
+import { BUNDLED_BLUEPRINT } from "./bundled-blueprint.js";
+import { deriveWalletScripts, getRefLockScript } from "./blueprint-core.js";
 import { PreRotKeyManager } from "./crypto.js";
-import { createLocalEvaluator } from "./private-submitter.js";
+import { createLocalEvaluator } from "./evaluator.js";
+import {
+  getUtxoLovelace as getLovelace,
+  resolveWalletCollateral,
+  sameOutRef,
+  submitSignedTransaction,
+} from "./funding.js";
 import {
   CURRENT_VERSION,
   STATE_TOKEN_NAME_HEX,
@@ -26,6 +32,7 @@ import {
 } from "./datum.js";
 import type {
   DeployRefScriptResult,
+  FundingWallet,
   InitWalletResult,
   OutputRef,
   PaymentOutput,
@@ -45,37 +52,9 @@ function assetUnit(policyId: string, assetNameHex: string): string {
   return `${policyId.toLowerCase()}${assetNameHex.toLowerCase()}`;
 }
 
-function getLovelace(utxo: UTxO): bigint {
-  const entry = utxo.output.amount.find((a) => a.unit === "lovelace");
-  return entry ? BigInt(entry.quantity) : 0n;
-}
-
 function hasThreadNft(utxo: UTxO, nftPolicyId: string): boolean {
   const unit = assetUnit(nftPolicyId, STATE_TOKEN_NAME_HEX);
   return utxo.output.amount.some((a) => a.unit.toLowerCase() === unit && BigInt(a.quantity) === 1n);
-}
-
-function pickCollateralUtxo(utxos: UTxO[]): UTxO {
-  const pureAda = utxos
-    .filter(
-      (u) =>
-        u.output.amount.length === 1 &&
-        u.output.amount[0]?.unit === "lovelace" &&
-        BigInt(u.output.amount[0].quantity) >= 3_000_000n
-    )
-    .sort((a, b) => (getLovelace(a) < getLovelace(b) ? -1 : getLovelace(a) > getLovelace(b) ? 1 : 0));
-  if (pureAda[0]) return pureAda[0];
-  const fallback = [...utxos]
-    .filter((u) => getLovelace(u) >= 3_000_000n)
-    .sort((a, b) => (getLovelace(a) < getLovelace(b) ? -1 : getLovelace(a) > getLovelace(b) ? 1 : 0));
-  if (!fallback[0]) {
-    throw new Error("No suitable collateral UTxO (>= 3 ADA) found in funding wallet");
-  }
-  return fallback[0];
-}
-
-function sameOutRef(a: UTxO, b: UTxO): boolean {
-  return a.input.txHash === b.input.txHash && a.input.outputIndex === b.input.outputIndex;
 }
 
 function mergeAssetTotals(outputs: PaymentOutput[]): Map<string, bigint> {
@@ -137,7 +116,7 @@ export class PreRotWallet {
   private readonly fetcher: IFetcher;
   private readonly submitter?: ISubmitter;
   private readonly evaluator?: IEvaluator;
-  private readonly fundingWallet?: MeshWallet;
+  private readonly fundingWallet?: FundingWallet;
   private readonly defaultExUnits?: Budget;
   private readonly autoSubmit: boolean;
 
@@ -181,7 +160,7 @@ export class PreRotWallet {
   }
 
   private async resolveFundingContext(options?: TxActionOptions): Promise<{
-    wallet?: MeshWallet;
+    wallet?: FundingWallet;
     collateralUtxo: UTxO;
     feeUtxos: UTxO[];
     fundingChangeAddress?: string;
@@ -207,7 +186,7 @@ export class PreRotWallet {
     }
 
     const utxos = await wallet.getUtxos();
-    const collateralUtxo = pickCollateralUtxo(utxos);
+    const collateralUtxo = await resolveWalletCollateral(wallet, utxos, 3_000_000n);
     const nonCollateral = utxos.filter((u) => !sameOutRef(u, collateralUtxo));
     const feeUtxos =
       options?.feeUtxos ?? (nonCollateral.length > 0 ? nonCollateral : utxos);
@@ -279,7 +258,7 @@ export class PreRotWallet {
     unsignedTx: string,
     keyIndex: number,
     options?: TxActionOptions,
-    fundingWallet?: MeshWallet
+    fundingWallet?: FundingWallet
   ): Promise<TxBuildResult> {
     let signedTx = await this.keyManager.signTxWithIndex(unsignedTx, keyIndex);
     if (fundingWallet) {
@@ -288,10 +267,11 @@ export class PreRotWallet {
     const shouldSubmit = options?.submit ?? this.autoSubmit;
     let txHash: string | undefined;
     if (shouldSubmit) {
-      if (!this.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await this.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        fundingWallet ?? this.fundingWallet
+      );
     }
     return { unsignedTx, signedTx, txHash };
   }
@@ -302,7 +282,7 @@ export class PreRotWallet {
    */
   static async initWallet(params: {
     keyManager: PreRotKeyManager;
-    fundingWallet: MeshWallet;
+    fundingWallet: FundingWallet;
     fetcher: IFetcher;
     submitter?: ISubmitter;
     evaluator?: IEvaluator;
@@ -321,7 +301,11 @@ export class PreRotWallet {
       throw new Error("Funding wallet has no UTxOs to seed the Thread NFT");
     }
 
-    const collateralUtxo = pickCollateralUtxo(fundingUtxos);
+    const collateralUtxo = await resolveWalletCollateral(
+      params.fundingWallet,
+      fundingUtxos,
+      3_000_000n
+    );
     const nonCollateralUtxos = fundingUtxos.filter(
       (u) => !sameOutRef(u, collateralUtxo)
     );
@@ -340,7 +324,7 @@ export class PreRotWallet {
     const config = deriveWalletScripts(
       utxoRef,
       networkId,
-      params.blueprint ?? loadBlueprint()
+      params.blueprint ?? BUNDLED_BLUEPRINT
     );
     const initialKey = await params.keyManager.deriveKey(0);
     const changeAddress = await params.fundingWallet.getChangeAddress();
@@ -408,10 +392,11 @@ export class PreRotWallet {
 
     let txHash: string | undefined;
     if (params.submit) {
-      if (!params.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await params.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(
+        signedTx,
+        params.submitter,
+        params.fundingWallet
+      );
     }
 
     return {
@@ -790,7 +775,7 @@ export class PreRotWallet {
    * (locked at the immutable `ref_lock` address by default) to drastically shrink transaction sizes and fees.
    */
   async deployReferenceScript(options?: {
-    fundingWallet?: MeshWallet;
+    fundingWallet?: FundingWallet;
     mode?: "immutable" | "owner";
     lockAddress?: string;
     lovelace?: string;
@@ -830,10 +815,7 @@ export class PreRotWallet {
 
     let txHash: string | undefined;
     if (options?.submit ?? this.autoSubmit) {
-      if (!this.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await this.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(signedTx, this.submitter, wallet);
     }
 
     return {

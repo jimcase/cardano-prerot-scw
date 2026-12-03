@@ -92,33 +92,72 @@ cardano-prerot-scw/
 │       ├── wallet.ak               # v1 Ed25519 pre-rotation SCW + 22 unit tests
 │       ├── wallet_pq.ak            # v2 WOTS+ post-quantum SCW + 8 unit tests (incl. TTL/withdrawal/cert tamper)
 │       └── ref_lock.ak             # Always-fail Reference Script lock + 1 unit test
-└── offchain/
-    ├── package.json                # ESM TypeScript library (@meshsdk/core v1.9.2)
-    ├── .env.example                # Preprod configuration template
-    ├── src/
-    │   ├── types.ts                # Core interfaces & config models
-    │   ├── crypto.ts               # blake2b_256 digest & PreRotKeyManager (Ed25519 HD)
-    │   ├── wots.ts                 # WotsKeyManager, computeTxSigHashFromCbor, PQ codecs
-    │   ├── datum.ts                # v1 datum/redeemer Mesh encoders & CBOR decoders
-    │   ├── blueprint.ts            # CIP-57 parameterization for v1, v2 & ref_lock
-    │   ├── wallet.ts               # PreRotWallet (v1 + Migrate + Reference Script)
-    │   ├── pq-wallet.ts            # PqPreRotWallet (v2 WOTS+ 2-pass tx builder)
-    │   ├── private-submitter.ts    # PrivateRelaySubmitter + createLocalEvaluator (Scalus)
-    │   ├── mock-provider.ts        # In-memory provider for offline tests
-    │   └── index.ts                # Public exports
-    ├── test/
-    │   ├── crypto.test.ts          # Golden blake2b_256 match, HD derivation, signing
-    │   ├── datum.test.ts           # Datum/redeemer serialization round-trips
-    │   ├── blueprint.test.ts       # Script hashes vs plutus.json & address formats
-    │   ├── wallet.test.ts          # v1 Scalus evaluation (init, rotate, ref script, close, migrate)
-    │   ├── private-submitter.test.ts # Private SPO HTTP/Ogmios failover, TTL, local eval
-    │   └── wots.test.ts            # WOTS+ tamper tests & v2 Scalus VM evaluation
-    └── scripts/
-        ├── deploy-ref-script.ts       # Phase 3: publish Reference Script on Preprod
-        ├── e2e-preprod.ts             # Phase 3: full v1 Preprod E2E lifecycle test
-        ├── e2e-preprod-batch-close.ts # Phase 3: multi-asset 8-UTxO batching + Close
-        ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
-        └── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
+├── offchain/
+│   ├── package.json                # ESM TypeScript library (@meshsdk/core v1.9.2)
+│   ├── .env.example                # Preprod configuration template
+│   ├── src/
+│   │   ├── types.ts                # Core interfaces, FundingWallet & config models
+│   │   ├── crypto.ts               # blake2b_256 digest & PreRotKeyManager (Ed25519 HD)
+│   │   ├── wots.ts                 # WotsKeyManager, computeTxSigHashFromCbor, PQ codecs
+│   │   ├── datum.ts                # v1 datum/redeemer Mesh encoders & CBOR decoders
+│   │   ├── blueprint.ts            # CIP-57 parameterization (Node loader + core helpers)
+│   │   ├── blueprint-core.ts       # Browser-safe script derivation using BUNDLED_BLUEPRINT
+│   │   ├── bundled-blueprint.ts    # Auto-generated CIP-57 blueprint module (sync:blueprint)
+│   │   ├── funding.ts              # CIP-30 BrowserWallet & MeshWallet collateral/submit helpers
+│   │   ├── evaluator.ts            # Browser-safe local Scalus Plutus V3 evaluator
+│   │   ├── wallet.ts               # PreRotWallet (v1 + Migrate + Reference Script)
+│   │   ├── pq-wallet.ts            # PqPreRotWallet (v2 WOTS+ initVault + 2-pass spend/close)
+│   │   ├── private-submitter.ts    # PrivateRelaySubmitter (Node HTTP/HTTPS + mTLS)
+│   │   ├── mock-provider.ts        # In-memory provider for offline tests
+│   │   ├── index.ts                # Node + full exports (`@cardano-prerot/scw-offchain`)
+│   │   └── browser.ts              # Browser/CIP-30 entrypoint (`@cardano-prerot/scw-offchain/browser`)
+│   ├── test/
+│   │   ├── crypto.test.ts          # Golden blake2b_256 match, HD derivation, signing
+│   │   ├── datum.test.ts           # Datum/redeemer serialization round-trips
+│   │   ├── blueprint.test.ts       # Script hashes vs plutus.json & address formats
+│   │   ├── wallet.test.ts          # v1 Scalus evaluation (init, rotate, ref script, close, migrate)
+│   │   ├── private-submitter.test.ts # Private SPO HTTP/Ogmios failover, TTL, local eval
+│   │   └── wots.test.ts            # WOTS+ tamper tests, initVault & v2 Scalus VM evaluation
+│   └── scripts/
+│       ├── sync-blueprint.mjs         # Syncs onchain/plutus.json -> src/bundled-blueprint.ts
+│       ├── deploy-ref-script.ts       # Phase 3: publish Reference Script on Preprod
+│       ├── e2e-preprod.ts             # Phase 3: full v1 Preprod E2E lifecycle test
+│       ├── e2e-preprod-batch-close.ts # Phase 3: multi-asset 8-UTxO batching + Close
+│       ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
+│       └── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
+└── web/                            # Safe-style Cardano PQ Vault dApp (Vite + React + CIP-30)
+    ├── vite.config.ts              # Vite + Tailwind v4 + WebCrypto/WASM/lodash-es config
+    └── src/
+        ├── lib/keystore.ts         # Client-side 24-word WOTS+ seed & AES-256-GCM localStorage
+        ├── lib/cardano.ts          # CIP-30 wallet adapter, Blockfrost Preprod & live inspection
+        └── components/             # VaultDashboard, SendRotatePanel, CreateRecoverClosePanel
+```
+
+### Browser / CIP-30 SDK (`@cardano-prerot/scw-offchain/browser`)
+
+Any CIP-30 browser wallet (Lace, Eternl, Vespr, Nami) can fund collateral and deploy or co-sign PQ Vault transactions via `FundingWallet`:
+
+```ts
+import { BrowserWallet } from "@meshsdk/core";
+import {
+  PqPreRotWallet,
+  WotsKeyManager,
+} from "@cardano-prerot/scw-offchain/browser";
+
+const cip30 = await BrowserWallet.enable("eternl");
+const wotsKeys = new WotsKeyManager(seed24Words);
+
+// 1-tx Safe deployment: Thread NFT mint + stake reg + Reference Script + State datum
+const init = await PqPreRotWallet.initVault({
+  wotsKeys,
+  fundingWallet: cip30,
+  fetcher: blockfrostProvider,
+  submitter: cip30,
+  useLocalEvaluator: true,
+  network: "preprod",
+  initialVaultLovelace: "10000000",
+  submit: true,
+});
 ```
 
 ---
@@ -138,9 +177,18 @@ aiken build
 ```bash
 cd offchain
 pnpm install
+pnpm run sync:blueprint
 pnpm run typecheck
 pnpm run build
-pnpm test
+pnpm test # 20/20 Vitest + Scalus Plutus V3 tests
+```
+
+### Safe-Style Web dApp (`web/`, CIP-30 + Preprod)
+
+```bash
+cd web
+pnpm install
+pnpm run dev # http://localhost:5173
 ```
 
 ### Live Preprod E2E Suites

@@ -1,13 +1,17 @@
 # Aiken build artifacts
 onchain/build/
 
-# Node / TypeScript
+# Node / TypeScript / Web dApp
 offchain/node_modules/
 offchain/dist/
+web/node_modules/
+web/dist/
 
 # Environment & local state
 .env
 offchain/.env
+web/.env
+web/.env.local
 wallet-config.json
 offchain/wallet-config.json
 wallet-pq-config.json

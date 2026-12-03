@@ -1,7 +1,8 @@
 import http from "node:http";
 import https from "node:https";
-import type { IEvaluator, IFetcher, ISubmitter, Network } from "@meshsdk/core";
-import { OfflineEvaluatorScalus } from "@meshsdk/core-cst";
+import type { ISubmitter } from "@meshsdk/core";
+
+export { createLocalEvaluator } from "./evaluator.js";
 
 export type PrivateRelayProtocol = "cardano-submit-api" | "ogmios";
 
@@ -19,17 +20,6 @@ export interface PrivateRelaySubmitterConfig {
   headers?: Record<string, string>;
   timeoutMs?: number;
   tls?: PrivateRelayTlsOptions;
-}
-
-/**
- * Create a 100% local Plutus script evaluator backed by Scalus so transaction bodies
- * and redeemers are never leaked to external evaluator APIs prior to private submission.
- */
-export function createLocalEvaluator(
-  fetcher: IFetcher,
-  network?: Network
-): IEvaluator {
-  return new OfflineEvaluatorScalus(fetcher, network);
 }
 
 /**

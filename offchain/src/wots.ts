@@ -129,8 +129,10 @@ function computeMessageSteps(msg32: Uint8Array): number[] {
   return steps;
 }
 
+const UTF8 = new TextEncoder();
+
 function foldPkRoot(pks: Uint8Array[]): Uint8Array {
-  let acc: Uint8Array = blake2b(Buffer.from("WOTS_PK_ROOT", "utf8"), {
+  let acc: Uint8Array = blake2b(UTF8.encode("WOTS_PK_ROOT"), {
     dkLen: 32,
   });
   for (const pk of pks) {
@@ -176,9 +178,9 @@ export class WotsKeyManager {
     if (!bip39.validateMnemonic(normalized)) {
       throw new Error("Invalid BIP39 mnemonic phrase");
     }
-    const entropy = Buffer.from(bip39.mnemonicToEntropy(normalized), "hex");
+    const entropy = hexToBytes(bip39.mnemonicToEntropy(normalized));
     this.masterSeed = blake2b(
-      concatBytes(Buffer.from("CARDANO_PREROT_WOTS_V2", "utf8"), entropy),
+      concatBytes(UTF8.encode("CARDANO_PREROT_WOTS_V2"), entropy),
       { dkLen: 32 }
     );
   }
@@ -424,7 +426,7 @@ export function computeTxSigHashFromCbor(
   }
 
   // Outputs in exact body order
-  const initAssetsAcc = blake2b(Buffer.from("ASSETS", "utf8"), { dkLen: 32 });
+  const initAssetsAcc = blake2b(UTF8.encode("ASSETS"), { dkLen: 32 });
   for (const out of body.outputs()) {
     const credBytes = encodeOutputCredentials(out.address());
     const val = out.amount();

@@ -8,15 +8,31 @@ import {
   type IEvaluator,
   type IFetcher,
   type ISubmitter,
-  type MeshWallet,
   type Network,
   type UTxO,
 } from "@meshsdk/core";
 import { Serialization } from "@meshsdk/core-cst";
-import { getRefLockScript, type PqWalletScriptConfig } from "./blueprint.js";
-import { STATE_TOKEN_NAME_HEX, encodeBurnStateRedeemer } from "./datum.js";
-import { createLocalEvaluator } from "./private-submitter.js";
+import { BUNDLED_BLUEPRINT } from "./bundled-blueprint.js";
 import {
+  derivePqWalletScripts,
+  deriveThreadNftScript,
+  getRefLockScript,
+  type PqWalletScriptConfig,
+} from "./blueprint-core.js";
+import {
+  STATE_TOKEN_NAME_HEX,
+  encodeBurnStateRedeemer,
+  encodeMintStateRedeemer,
+} from "./datum.js";
+import { createLocalEvaluator } from "./evaluator.js";
+import {
+  getUtxoLovelace as getLovelace,
+  resolveWalletCollateral,
+  sameOutRef,
+  submitSignedTransaction,
+} from "./funding.js";
+import {
+  PQ_VERSION,
   WOTS_SIG_LENGTH,
   WotsKeyManager,
   computeTxSigHashFromCbor,
@@ -29,6 +45,8 @@ import {
 } from "./wots.js";
 import type {
   DeployRefScriptResult,
+  FundingWallet,
+  OutputRef,
   PaymentOutput,
   PlutusBlueprint,
   TxActionOptions,
@@ -41,6 +59,7 @@ const DEFAULT_PQ_WITHDRAW_BUDGET: Budget = {
   steps: 1_150_000_000,
 };
 const DEFAULT_PQ_MINT_BUDGET: Budget = { mem: 180_000, steps: 65_000_000 };
+const DEFAULT_PQ_STATE_LOVELACE = "2000000";
 const DEFAULT_PQ_REF_SCRIPT_LOVELACE = "35000000";
 
 const REDEEMER_TAG_NAMES: Record<number, Action["tag"]> = {
@@ -92,48 +111,11 @@ function assetUnit(policyId: string, assetNameHex: string): string {
   return `${policyId.toLowerCase()}${assetNameHex.toLowerCase()}`;
 }
 
-function getLovelace(utxo: UTxO): bigint {
-  const entry = utxo.output.amount.find((a) => a.unit === "lovelace");
-  return entry ? BigInt(entry.quantity) : 0n;
-}
-
 function hasThreadNft(utxo: UTxO, nftPolicyId: string): boolean {
   const unit = assetUnit(nftPolicyId, STATE_TOKEN_NAME_HEX);
   return utxo.output.amount.some(
     (a) => a.unit.toLowerCase() === unit && BigInt(a.quantity) === 1n
   );
-}
-
-function sameOutRef(a: UTxO, b: UTxO): boolean {
-  return (
-    a.input.txHash === b.input.txHash &&
-    a.input.outputIndex === b.input.outputIndex
-  );
-}
-
-function pickCollateralUtxo(utxos: UTxO[]): UTxO {
-  const pureAda = utxos
-    .filter(
-      (u) =>
-        u.output.amount.length === 1 &&
-        u.output.amount[0]?.unit === "lovelace" &&
-        BigInt(u.output.amount[0].quantity) >= 5_000_000n
-    )
-    .sort((a, b) =>
-      getLovelace(a) < getLovelace(b) ? -1 : getLovelace(a) > getLovelace(b) ? 1 : 0
-    );
-  if (pureAda[0]) return pureAda[0];
-  const fallback = [...utxos]
-    .filter((u) => getLovelace(u) >= 5_000_000n)
-    .sort((a, b) =>
-      getLovelace(a) < getLovelace(b) ? -1 : getLovelace(a) > getLovelace(b) ? 1 : 0
-    );
-  if (!fallback[0]) {
-    throw new Error(
-      "No suitable collateral UTxO (>= 5 ADA) found in funding wallet"
-    );
-  }
-  return fallback[0];
 }
 
 function selectVaultUtxosForOutputs(
@@ -192,10 +174,37 @@ export interface PqWalletOptions {
   evaluator?: IEvaluator;
   useLocalEvaluator?: boolean;
   network?: Network;
-  fundingWallet?: MeshWallet;
+  fundingWallet?: FundingWallet;
   spendExUnits?: Budget;
   withdrawExUnits?: Budget;
   submit?: boolean;
+}
+
+export interface InitPqVaultParams {
+  wotsKeys: WotsKeyManager;
+  fundingWallet: FundingWallet;
+  fetcher: IFetcher;
+  submitter?: ISubmitter;
+  evaluator?: IEvaluator;
+  useLocalEvaluator?: boolean;
+  network?: Network;
+  networkId?: 0 | 1;
+  seedUtxo?: UTxO;
+  stateLovelace?: string;
+  initialVaultLovelace?: string;
+  deployRefScript?: boolean;
+  refScriptMode?: "immutable" | "owner";
+  refScriptLovelace?: string;
+  registerStake?: boolean;
+  blueprint?: PlutusBlueprint;
+  exUnits?: { mint?: Budget; cert?: Budget };
+  submit?: boolean;
+}
+
+export interface InitPqVaultResult extends TxBuildResult {
+  config: PqWalletScriptConfig;
+  initialKey: DerivedWotsKey;
+  lockAddress?: string;
 }
 
 /**
@@ -208,7 +217,7 @@ export class PqPreRotWallet {
   private readonly submitter?: ISubmitter;
   private readonly preflightEvaluator?: IEvaluator;
   private readonly network: Network;
-  private readonly fundingWallet?: MeshWallet;
+  private readonly fundingWallet?: FundingWallet;
   private readonly spendExUnits: Budget;
   private readonly withdrawExUnits: Budget;
   private readonly autoSubmit: boolean;
@@ -236,11 +245,168 @@ export class PqPreRotWallet {
   }
 
   /**
+   * Direct 1-tx Safe-style initialization of a brand-new Post-Quantum WOTS+ Vault:
+   * mints the singleton Thread NFT, registers the `wallet_pq` stake credential,
+   * optionally deploys its Reference Script (output 0), creates the `nonce = 0`
+   * State UTxO (`PqWalletDatum`), and optionally funds an initial Vault UTxO.
+   *
+   * Compatible with any CIP-30 `BrowserWallet` or `MeshWallet`.
+   */
+  static async initVault(params: InitPqVaultParams): Promise<InitPqVaultResult> {
+    const networkId = params.networkId ?? 0;
+    const blueprint = params.blueprint ?? BUNDLED_BLUEPRINT;
+    const fundingUtxos = await params.fundingWallet.getUtxos();
+    if (fundingUtxos.length === 0) {
+      throw new Error("Funding wallet has no UTxOs to seed the Thread NFT");
+    }
+
+    const collateralUtxo = await resolveWalletCollateral(
+      params.fundingWallet,
+      fundingUtxos,
+      5_000_000n
+    );
+    const nonCollateral = fundingUtxos.filter(
+      (u) => !sameOutRef(u, collateralUtxo)
+    );
+    const selectableUtxos =
+      nonCollateral.length > 0 ? nonCollateral : fundingUtxos;
+
+    const seedUtxo =
+      params.seedUtxo ??
+      selectableUtxos.find((u) => getLovelace(u) >= 50_000_000n) ??
+      selectableUtxos[0]!;
+    const utxoRef: OutputRef = {
+      txHash: seedUtxo.input.txHash,
+      outputIndex: seedUtxo.input.outputIndex,
+    };
+
+    const { threadNftScriptCbor, nftPolicyId } = deriveThreadNftScript(
+      utxoRef,
+      blueprint
+    );
+    const baseConfig = derivePqWalletScripts(nftPolicyId, networkId, blueprint);
+    const initialKey = params.wotsKeys.deriveKey(0, nftPolicyId);
+    const changeAddress = await params.fundingWallet.getChangeAddress();
+    const stateLovelace = params.stateLovelace ?? DEFAULT_PQ_STATE_LOVELACE;
+    const deployRef = params.deployRefScript ?? true;
+    const refMode = params.refScriptMode ?? "immutable";
+    const lockAddress = deployRef
+      ? refMode === "owner"
+        ? changeAddress
+        : getRefLockScript(networkId, blueprint).address
+      : undefined;
+
+    const evaluator =
+      params.evaluator ??
+      (params.useLocalEvaluator
+        ? createLocalEvaluator(
+            params.fetcher,
+            params.network ?? (networkId === 0 ? "preprod" : "mainnet")
+          )
+        : undefined);
+
+    const txBuilder = new MeshTxBuilder({
+      fetcher: params.fetcher,
+      submitter: params.submitter,
+      evaluator,
+    });
+
+    txBuilder.txIn(
+      seedUtxo.input.txHash,
+      seedUtxo.input.outputIndex,
+      seedUtxo.output.amount,
+      seedUtxo.output.address
+    );
+
+    txBuilder
+      .mintPlutusScriptV3()
+      .mint("1", nftPolicyId, STATE_TOKEN_NAME_HEX)
+      .mintingScript(threadNftScriptCbor)
+      .mintRedeemerValue(encodeMintStateRedeemer(), "Mesh", params.exUnits?.mint);
+
+    if (params.registerStake ?? true) {
+      txBuilder
+        .registerStakeCertificate(baseConfig.rewardAddress)
+        .certificateScript(baseConfig.walletScriptCbor, "V3")
+        .certificateRedeemerValue(mConStr0([]), "Mesh", params.exUnits?.cert);
+    }
+
+    if (deployRef && lockAddress) {
+      txBuilder
+        .txOut(lockAddress, [
+          {
+            unit: "lovelace",
+            quantity: params.refScriptLovelace ?? DEFAULT_PQ_REF_SCRIPT_LOVELACE,
+          },
+        ])
+        .txOutReferenceScript(baseConfig.walletScriptCbor, "V3");
+    }
+
+    const nftUnit = assetUnit(nftPolicyId, STATE_TOKEN_NAME_HEX);
+    const initialDatum = encodePqWalletDatum({
+      version: PQ_VERSION,
+      nextPkRoot: initialKey.pkRootHex,
+      nonce: 0,
+    });
+
+    txBuilder
+      .txOut(baseConfig.walletAddress, [
+        { unit: "lovelace", quantity: stateLovelace },
+        { unit: nftUnit, quantity: "1" },
+      ])
+      .txOutInlineDatumValue(initialDatum);
+
+    if (params.initialVaultLovelace && BigInt(params.initialVaultLovelace) > 0n) {
+      txBuilder.txOut(baseConfig.walletAddress, [
+        { unit: "lovelace", quantity: params.initialVaultLovelace },
+      ]);
+    }
+
+    txBuilder
+      .txInCollateral(
+        collateralUtxo.input.txHash,
+        collateralUtxo.input.outputIndex,
+        collateralUtxo.output.amount,
+        collateralUtxo.output.address
+      )
+      .changeAddress(changeAddress)
+      .selectUtxosFrom(selectableUtxos);
+
+    const unsignedTx = await txBuilder.complete();
+    const signedTx = await params.fundingWallet.signTx(unsignedTx, false);
+
+    let txHash: string | undefined;
+    if (params.submit) {
+      txHash = await submitSignedTransaction(
+        signedTx,
+        params.submitter,
+        params.fundingWallet
+      );
+    }
+
+    const config: PqWalletScriptConfig = {
+      ...baseConfig,
+      utxoRef,
+      threadNftScriptCbor,
+      ...(txHash && deployRef ? { refScriptUtxo: { txHash, outputIndex: 0 } } : {}),
+    };
+
+    return {
+      unsignedTx,
+      signedTx,
+      txHash,
+      config,
+      initialKey,
+      lockAddress,
+    };
+  }
+
+  /**
    * Register the `wallet_pq` stake credential AND deploy its immutable Reference Script UTxO
    * at `ref_lock` in a single setup transaction before migrating funds from v1.
    */
   async registerStakeAndDeployRefScript(options?: {
-    fundingWallet?: MeshWallet;
+    fundingWallet?: FundingWallet;
     lovelace?: string;
     blueprint?: PlutusBlueprint;
     certExUnits?: Budget;
@@ -253,7 +419,11 @@ export class PqPreRotWallet {
       );
     }
     const utxos = await wallet.getUtxos();
-    const collateralUtxo = pickCollateralUtxo(utxos);
+    const collateralUtxo = await resolveWalletCollateral(
+      wallet,
+      utxos,
+      5_000_000n
+    );
     const nonCollateral = utxos.filter((u) => !sameOutRef(u, collateralUtxo));
     const selectable = nonCollateral.length > 0 ? nonCollateral : utxos;
     const changeAddress = await wallet.getChangeAddress();
@@ -296,10 +466,7 @@ export class PqPreRotWallet {
 
     let txHash: string | undefined;
     if (options?.submit ?? this.autoSubmit) {
-      if (!this.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await this.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(signedTx, this.submitter, wallet);
     }
 
     return {
@@ -447,7 +614,7 @@ export class PqPreRotWallet {
   }
 
   private async resolveFundingContext(options?: TxActionOptions): Promise<{
-    wallet?: MeshWallet;
+    wallet?: FundingWallet;
     collateralUtxo: UTxO;
     feeUtxos: UTxO[];
     fundingChangeAddress?: string;
@@ -472,7 +639,11 @@ export class PqPreRotWallet {
       );
     }
     const utxos = await wallet.getUtxos();
-    const collateralUtxo = pickCollateralUtxo(utxos);
+    const collateralUtxo = await resolveWalletCollateral(
+      wallet,
+      utxos,
+      5_000_000n
+    );
     const nonCollateral = utxos.filter((u) => !sameOutRef(u, collateralUtxo));
     return {
       wallet,
@@ -728,10 +899,11 @@ export class PqPreRotWallet {
 
     let txHash: string | undefined;
     if (options?.submit ?? this.autoSubmit) {
-      if (!this.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await this.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        funding.wallet
+      );
     }
 
     return { unsignedTx, signedTx, txHash };
@@ -743,9 +915,16 @@ export class PqPreRotWallet {
 
   async closeWallet(
     destinationAddress: string,
-    threadNftScriptCbor: string,
+    threadNftScriptCbor?: string,
     options?: TxActionOptions
   ): Promise<TxBuildResult> {
+    const resolvedNftScriptCbor =
+      threadNftScriptCbor ?? this.config.threadNftScriptCbor;
+    if (!resolvedNftScriptCbor) {
+      throw new Error(
+        "threadNftScriptCbor is required to burn the Thread NFT on close"
+      );
+    }
     const synced = await this.syncWallet();
     const funding = await this.resolveFundingContext(options);
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
@@ -773,7 +952,7 @@ export class PqPreRotWallet {
       txBuilder
         .mintPlutusScriptV3()
         .mint("-1", this.config.nftPolicyId, STATE_TOKEN_NAME_HEX)
-        .mintingScript(threadNftScriptCbor)
+        .mintingScript(resolvedNftScriptCbor)
         .mintRedeemerValue(
           encodeBurnStateRedeemer(),
           "Mesh",
@@ -811,10 +990,11 @@ export class PqPreRotWallet {
 
     let txHash: string | undefined;
     if (options?.submit ?? this.autoSubmit) {
-      if (!this.submitter) {
-        throw new Error("submit=true requested but no submitter configured");
-      }
-      txHash = await this.submitter.submitTx(signedTx);
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        funding.wallet
+      );
     }
     return { unsignedTx, signedTx, txHash };
   }

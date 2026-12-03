@@ -51,7 +51,7 @@ export function computeVkhFromPubKey(pubKeyHex: string): string {
  * and remain unlinkable across key rotations.
  */
 export class PreRotKeyManager {
-  private readonly entropy: Buffer;
+  private readonly entropy: Uint8Array;
   public readonly accountIndex: number;
 
   constructor(mnemonic: string | string[], accountIndex = 1) {
@@ -63,13 +63,16 @@ export class PreRotKeyManager {
     if (!Number.isInteger(accountIndex) || accountIndex < 0) {
       throw new Error(`Invalid accountIndex: ${accountIndex}`);
     }
-    this.entropy = Buffer.from(bip39.mnemonicToEntropy(normalized), "hex");
+    this.entropy = hexToBytes(bip39.mnemonicToEntropy(normalized));
     this.accountIndex = accountIndex;
   }
 
   private async derivePrivateKeyAt(index: number): Promise<Crypto.Ed25519PrivateKey> {
     await Crypto.ready();
-    const rootKey = Crypto.Bip32PrivateKey.fromBip39Entropy(this.entropy, "");
+    const rootKey = Crypto.Bip32PrivateKey.fromBip39Entropy(
+      this.entropy as unknown as Buffer,
+      ""
+    );
     const path = [
       hardened(1852),
       hardened(1815),

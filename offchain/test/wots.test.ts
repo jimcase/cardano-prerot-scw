@@ -297,4 +297,58 @@ describe("Phase 4 Post-Quantum WOTS+ SDK & Scalus Verification", () => {
     expect(closeEval.find((a) => a.tag === "REWARD")).toBeDefined();
     expect(closeEval.find((a) => a.tag === "MINT")).toBeDefined();
   });
+
+  it("initializes a brand-new PQ Vault directly in 1 transaction via PqPreRotWallet.initVault (CIP-30 style + Scalus)", async () => {
+    await Crypto.ready();
+    const provider = new InMemoryMockProvider();
+    const fundingWallet = new MeshWallet({
+      networkId: 0,
+      fetcher: provider,
+      submitter: provider,
+      key: { type: "mnemonic", words: TEST_MNEMONIC.split(" ") },
+    });
+    await fundingWallet.init();
+    const fundingAddr = await fundingWallet.getChangeAddress();
+
+    provider.setAddressUtxos(fundingAddr, [
+      {
+        input: { txHash: "aa".repeat(32), outputIndex: 0 },
+        output: {
+          address: fundingAddr,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+        },
+      },
+      {
+        input: { txHash: "bb".repeat(32), outputIndex: 0 },
+        output: {
+          address: fundingAddr,
+          amount: [{ unit: "lovelace", quantity: "80000000" }],
+        },
+      },
+    ]);
+
+    const wotsKeys = new WotsKeyManager(TEST_MNEMONIC);
+    const initRes = await PqPreRotWallet.initVault({
+      wotsKeys,
+      fundingWallet,
+      fetcher: provider,
+      submitter: provider,
+      useLocalEvaluator: true,
+      network: "preprod",
+      networkId: 0,
+      initialVaultLovelace: "10000000",
+      refScriptMode: "immutable",
+      submit: true,
+    });
+
+    expect(initRes.txHash).toBeTruthy();
+    expect(initRes.config.nftPolicyId).toHaveLength(56);
+    expect(initRes.config.refScriptUtxo?.outputIndex).toBe(0);
+    expect(initRes.config.threadNftScriptCbor).toBeTruthy();
+
+    const parsedInit = Serialization.Transaction.fromCbor(
+      initRes.unsignedTx as Serialization.TxCBOR
+    );
+    expect(parsedInit.body().outputs().length).toBeGreaterThanOrEqual(3);
+  });
 });
