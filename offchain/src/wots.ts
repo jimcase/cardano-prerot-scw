@@ -8,6 +8,7 @@ import {
   mConStr2,
   type Data,
   type Network,
+  type UTxO,
 } from "@meshsdk/core";
 import { Cardano, Serialization } from "@meshsdk/core-cst";
 import * as bip39 from "bip39";
@@ -16,6 +17,7 @@ export const WOTS_SIG_LENGTH = 2144;
 export const WOTS_CHAINS = 67;
 export const PQ_VERSION = 2;
 export const MULTISIG_PQ_VERSION = 3;
+export const DEFAULT_WOTS_MAX_VERIFY_STEPS = 405;
 
 export interface PqWalletDatumModel {
   version: number;
@@ -75,16 +77,6 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function compareCanonicalCborBytes(aHex: string, bHex: string): number {
-  const a = hexToBytes(aHex);
-  const b = hexToBytes(bHex);
-  if (a.length !== b.length) return a.length - b.length;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
-  }
-  return 0;
-}
-
 function compareLexBytes(aHex: string, bHex: string): number {
   const a = hexToBytes(aHex);
   const b = hexToBytes(bHex);
@@ -93,6 +85,26 @@ function compareLexBytes(aHex: string, bHex: string): number {
     if (a[i]! !== b[i]!) return a[i]! - b[i]!;
   }
   return a.length - b.length;
+}
+
+/**
+ * Compute the total number of Blake2b chain steps executed on-chain to verify a
+ * 32-byte digest (`sum_{j=0..66} (15 - step_j)`), including the 3 checksum chains.
+ */
+export function computeWotsVerifySteps(msgHashHexOrBytes: string | Uint8Array): number {
+  const msg =
+    typeof msgHashHexOrBytes === "string"
+      ? assertHexBytes(msgHashHexOrBytes, 32, "msgHash")
+      : msgHashHexOrBytes;
+  if (msg.length !== 32) {
+    throw new Error(`Expected 32-byte message hash, got ${msg.length} bytes`);
+  }
+  const steps = computeMessageSteps(msg);
+  let verifySteps = 0;
+  for (let j = 0; j < WOTS_CHAINS; j += 1) {
+    verifySteps += 15 - steps[j]!;
+  }
+  return verifySteps;
 }
 
 function assertHexBytes(hex: string, expectedBytes: number, label: string): Uint8Array {
@@ -432,91 +444,289 @@ export class WotsKeyManager {
   }
 }
 
-function encodeCredential(cred: Cardano.Credential): Uint8Array {
-  const typeByte = cred.type === Cardano.CredentialType.KeyHash ? 0 : 1;
-  return concatBytes(Uint8Array.of(typeByte), hexToBytes(cred.hash));
+export type PlutusDataNode =
+  | { type: "constr"; index: bigint; fields: PlutusDataNode[] }
+  | { type: "map"; entries: Array<[PlutusDataNode, PlutusDataNode]> }
+  | { type: "list"; items: PlutusDataNode[] }
+  | { type: "int"; value: bigint }
+  | { type: "bytes"; value: Uint8Array };
+
+const PD_U64 = 1n << 64n;
+const EMPTY_BYTES = new Uint8Array(0);
+const pdConstr = (index: number | bigint, fields: PlutusDataNode[]): PlutusDataNode => ({
+  type: "constr",
+  index: BigInt(index),
+  fields,
+});
+const pdList = (items: PlutusDataNode[]): PlutusDataNode => ({ type: "list", items });
+const pdMap = (
+  entries: Array<[PlutusDataNode, PlutusDataNode]>
+): PlutusDataNode => ({ type: "map", entries });
+const pdInt = (value: number | bigint): PlutusDataNode => ({
+  type: "int",
+  value: BigInt(value),
+});
+const pdBytes = (value: Uint8Array): PlutusDataNode => ({ type: "bytes", value });
+const PD_FALSE = pdConstr(0, []);
+const PD_TRUE = pdConstr(1, []);
+const PD_NONE = pdConstr(1, []);
+const pdSome = (v: PlutusDataNode): PlutusDataNode => pdConstr(0, [v]);
+
+function writeCborHead(out: number[], major: number, n: bigint): void {
+  const m = major << 5;
+  if (n < 24n) {
+    out.push(m | Number(n));
+    return;
+  }
+  let size = 8;
+  let info = 27;
+  if (n < 0x100n) {
+    size = 1;
+    info = 24;
+  } else if (n < 0x10000n) {
+    size = 2;
+    info = 25;
+  } else if (n < 0x100000000n) {
+    size = 4;
+    info = 26;
+  }
+  out.push(m | info);
+  for (let i = size - 1; i >= 0; i -= 1) {
+    out.push(Number((n >> BigInt(8 * i)) & 0xffn));
+  }
 }
 
-function encodeDRep(drep: Cardano.DelegateRepresentative): Uint8Array {
+function writePlutusBytes(out: number[], b: Uint8Array): void {
+  if (b.length <= 64) {
+    writeCborHead(out, 2, BigInt(b.length));
+    for (let i = 0; i < b.length; i += 1) out.push(b[i]!);
+    return;
+  }
+  out.push(0x5f);
+  for (let at = 0; at < b.length; at += 64) {
+    const end = Math.min(at + 64, b.length);
+    writeCborHead(out, 2, BigInt(end - at));
+    for (let i = at; i < end; i += 1) out.push(b[i]!);
+  }
+  out.push(0xff);
+}
+
+function bigintMagnitudeBytes(n: bigint): Uint8Array {
+  let hex = n.toString(16);
+  if (hex.length % 2 === 1) hex = `0${hex}`;
+  return hexToBytes(hex);
+}
+
+function writePlutusInt(out: number[], n: bigint): void {
+  if (n >= 0n) {
+    if (n < PD_U64) writeCborHead(out, 0, n);
+    else {
+      out.push(0xc2);
+      writePlutusBytes(out, bigintMagnitudeBytes(n));
+    }
+    return;
+  }
+  const m = -1n - n;
+  if (m < PD_U64) writeCborHead(out, 1, m);
+  else {
+    out.push(0xc3);
+    writePlutusBytes(out, bigintMagnitudeBytes(m));
+  }
+}
+
+function writePlutusList(out: number[], items: readonly PlutusDataNode[]): void {
+  if (items.length === 0) {
+    out.push(0x80);
+    return;
+  }
+  out.push(0x9f);
+  for (const item of items) writePlutusDataNode(out, item);
+  out.push(0xff);
+}
+
+function writePlutusDataNode(out: number[], node: PlutusDataNode): void {
+  switch (node.type) {
+    case "constr": {
+      if (node.index < 7n) {
+        writeCborHead(out, 6, 121n + node.index);
+      } else if (node.index < 128n) {
+        writeCborHead(out, 6, 1280n + node.index - 7n);
+      } else {
+        writeCborHead(out, 6, 102n);
+        out.push(0x82);
+        writeCborHead(out, 0, node.index);
+      }
+      writePlutusList(out, node.fields);
+      return;
+    }
+    case "map": {
+      writeCborHead(out, 5, BigInt(node.entries.length));
+      for (const [k, v] of node.entries) {
+        writePlutusDataNode(out, k);
+        writePlutusDataNode(out, v);
+      }
+      return;
+    }
+    case "list": {
+      writePlutusList(out, node.items);
+      return;
+    }
+    case "int": {
+      writePlutusInt(out, node.value);
+      return;
+    }
+    case "bytes": {
+      writePlutusBytes(out, node.value);
+      return;
+    }
+  }
+}
+
+/**
+ * Exact off-chain replica of Plutus V3 `builtin.serialise_data` (`PlutusCore.Data.encodeData`).
+ */
+export function serialisePlutusData(node: PlutusDataNode): Uint8Array {
+  const out: number[] = [];
+  writePlutusDataNode(out, node);
+  return Uint8Array.from(out);
+}
+
+function plutusDataFromCst(pd: Serialization.PlutusData): PlutusDataNode {
+  switch (pd.getKind()) {
+    case Serialization.PlutusDataKind.ConstrPlutusData: {
+      const constr = pd.asConstrPlutusData()!;
+      const list = constr.getData();
+      const fields: PlutusDataNode[] = [];
+      for (let i = 0; i < list.getLength(); i += 1) {
+        fields.push(plutusDataFromCst(list.get(i)));
+      }
+      return pdConstr(constr.getAlternative(), fields);
+    }
+    case Serialization.PlutusDataKind.Map: {
+      const m = pd.asMap()!;
+      const keys = m.getKeys();
+      const entries: Array<[PlutusDataNode, PlutusDataNode]> = [];
+      for (let i = 0; i < keys.getLength(); i += 1) {
+        const k = keys.get(i);
+        const v = m.get(k)!;
+        entries.push([plutusDataFromCst(k), plutusDataFromCst(v)]);
+      }
+      return pdMap(entries);
+    }
+    case Serialization.PlutusDataKind.List: {
+      const list = pd.asList()!;
+      const items: PlutusDataNode[] = [];
+      for (let i = 0; i < list.getLength(); i += 1) {
+        items.push(plutusDataFromCst(list.get(i)));
+      }
+      return pdList(items);
+    }
+    case Serialization.PlutusDataKind.Integer: {
+      return pdInt(pd.asInteger()!);
+    }
+    case Serialization.PlutusDataKind.Bytes: {
+      return pdBytes(pd.asBoundedBytes()!);
+    }
+    default:
+      throw new Error(`Unsupported PlutusData kind: ${pd.getKind()}`);
+  }
+}
+
+function encodeCredentialData(cred: Cardano.Credential): PlutusDataNode {
+  const idx = cred.type === Cardano.CredentialType.KeyHash ? 0 : 1;
+  return pdConstr(idx, [pdBytes(hexToBytes(cred.hash))]);
+}
+
+function encodeAddressData(addr: Cardano.Address): PlutusDataNode {
+  const props = addr.getProps();
+  if (!props.paymentPart) {
+    throw new Error("Bootstrap/Byron addresses are not supported by Plutus V3 WOTS+ tx hash");
+  }
+  const payNode = encodeCredentialData(props.paymentPart);
+  let stakeNode: PlutusDataNode = PD_NONE;
+  if (props.delegationPart) {
+    stakeNode = pdSome(pdConstr(0, [encodeCredentialData(props.delegationPart)]));
+  } else if (props.pointer) {
+    stakeNode = pdSome(
+      pdConstr(1, [
+        pdInt(props.pointer.slot),
+        pdInt(props.pointer.txIndex),
+        pdInt(props.pointer.certIndex),
+      ])
+    );
+  }
+  return pdConstr(0, [payNode, stakeNode]);
+}
+
+function encodeDRepData(drep: Cardano.DelegateRepresentative): PlutusDataNode {
   if ("hash" in drep && "type" in drep) {
-    return concatBytes(Uint8Array.of(0), encodeCredential(drep));
+    return pdConstr(0, [encodeCredentialData(drep)]);
   }
   if (drep.__typename === "AlwaysAbstain") {
-    return Uint8Array.of(1);
+    return pdConstr(1, []);
   }
   if (drep.__typename === "AlwaysNoConfidence") {
-    return Uint8Array.of(2);
+    return pdConstr(2, []);
   }
   throw new Error(`Unsupported DRep shape in WOTS+ tx hash: ${JSON.stringify(drep)}`);
 }
 
-function encodePoolDelegate(poolId: Cardano.PoolId): Uint8Array {
-  return concatBytes(
-    Uint8Array.of(0),
-    hexToBytes(Cardano.PoolId.toKeyHash(poolId).toString())
-  );
-}
-
-function encodeCertificate(cert: Serialization.Certificate): Uint8Array {
+function encodeCertificateData(cert: Serialization.Certificate): PlutusDataNode {
   const core = cert.toCore();
   switch (core.__typename) {
     case Cardano.CertificateType.StakeRegistration:
     case Cardano.CertificateType.Registration:
-      return concatBytes(
-        Uint8Array.of(0),
-        encodeCredential(core.stakeCredential)
-      );
+      return pdConstr(0, [encodeCredentialData(core.stakeCredential), PD_NONE]);
     case Cardano.CertificateType.StakeDeregistration:
     case Cardano.CertificateType.Unregistration:
-      return concatBytes(
-        Uint8Array.of(1),
-        encodeCredential(core.stakeCredential)
-      );
-    case Cardano.CertificateType.StakeDelegation:
-      return concatBytes(
-        Uint8Array.of(2),
-        encodeCredential(core.stakeCredential),
-        encodePoolDelegate(core.poolId)
-      );
+      return pdConstr(1, [encodeCredentialData(core.stakeCredential), PD_NONE]);
+    case Cardano.CertificateType.StakeDelegation: {
+      const poolKh = hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString());
+      return pdConstr(2, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(0, [pdBytes(poolKh)]),
+      ]);
+    }
     case Cardano.CertificateType.VoteDelegation:
-      return concatBytes(
-        Uint8Array.of(2),
-        encodeCredential(core.stakeCredential),
-        Uint8Array.of(1),
-        encodeDRep(core.dRep)
-      );
-    case Cardano.CertificateType.StakeVoteDelegation:
-      return concatBytes(
-        Uint8Array.of(2),
-        encodeCredential(core.stakeCredential),
-        Uint8Array.of(2),
-        hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString()),
-        encodeDRep(core.dRep)
-      );
-    case Cardano.CertificateType.StakeRegistrationDelegation:
-      return concatBytes(
-        Uint8Array.of(3),
-        encodeCredential(core.stakeCredential),
-        encodePoolDelegate(core.poolId),
-        uint64BE(BigInt(core.deposit))
-      );
+      return pdConstr(2, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(1, [encodeDRepData(core.dRep)]),
+      ]);
+    case Cardano.CertificateType.StakeVoteDelegation: {
+      const poolKh = hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString());
+      return pdConstr(2, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(2, [pdBytes(poolKh), encodeDRepData(core.dRep)]),
+      ]);
+    }
+    case Cardano.CertificateType.StakeRegistrationDelegation: {
+      const poolKh = hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString());
+      return pdConstr(3, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(0, [pdBytes(poolKh)]),
+        pdInt(core.deposit),
+      ]);
+    }
     case Cardano.CertificateType.VoteRegistrationDelegation:
-      return concatBytes(
-        Uint8Array.of(3),
-        encodeCredential(core.stakeCredential),
-        Uint8Array.of(1),
-        encodeDRep(core.dRep),
-        uint64BE(BigInt(core.deposit))
-      );
-    case Cardano.CertificateType.StakeVoteRegistrationDelegation:
-      return concatBytes(
-        Uint8Array.of(3),
-        encodeCredential(core.stakeCredential),
-        Uint8Array.of(2),
-        hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString()),
-        encodeDRep(core.dRep),
-        uint64BE(BigInt(core.deposit))
-      );
+      return pdConstr(3, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(1, [encodeDRepData(core.dRep)]),
+        pdInt(core.deposit),
+      ]);
+    case Cardano.CertificateType.StakeVoteRegistrationDelegation: {
+      const poolKh = hexToBytes(Cardano.PoolId.toKeyHash(core.poolId).toString());
+      return pdConstr(3, [
+        encodeCredentialData(core.stakeCredential),
+        pdConstr(2, [pdBytes(poolKh), encodeDRepData(core.dRep)]),
+        pdInt(core.deposit),
+      ]);
+    }
+    case Cardano.CertificateType.RegisterDelegateRepresentative:
+      return pdConstr(4, [encodeCredentialData(core.dRepCredential), pdInt(core.deposit)]);
+    case Cardano.CertificateType.UpdateDelegateRepresentative:
+      return pdConstr(5, [encodeCredentialData(core.dRepCredential)]);
+    case Cardano.CertificateType.UnregisterDelegateRepresentative:
+      return pdConstr(6, [encodeCredentialData(core.dRepCredential), pdInt(core.deposit)]);
     default:
       throw new Error(
         `Unsupported certificate type in WOTS+ computeTxSigHashFromCbor: ${core.__typename}`
@@ -524,43 +734,291 @@ function encodeCertificate(cert: Serialization.Certificate): Uint8Array {
   }
 }
 
-function encodeOutputCredentials(addr: Cardano.Address): Uint8Array {
-  const props = addr.getProps();
-  const pay = props.paymentPart;
-  if (!pay) {
-    throw new Error("Bootstrap/Byron addresses are not supported by WOTS+ tx hash");
-  }
-  const payBytes = encodeCredential(pay);
-
-  let stakeBytes: Uint8Array;
-  if (props.delegationPart) {
-    stakeBytes = concatBytes(
-      Uint8Array.of(1),
-      encodeCredential(props.delegationPart)
-    );
-  } else if (props.pointer) {
-    stakeBytes = Uint8Array.of(2);
-  } else {
-    stakeBytes = Uint8Array.of(0);
-  }
-
-  return concatBytes(payBytes, stakeBytes);
+interface MultiAssetEntry {
+  pid: string;
+  name: string;
+  qty: bigint;
 }
 
-function encodeOutputDatum(out: Serialization.TransactionOutput): Uint8Array {
+function encodeValueData(
+  lovelace: bigint,
+  multiAssets: MultiAssetEntry[],
+  includeAdaIfPositive: boolean
+): PlutusDataNode {
+  const policyMapEntries: Array<[PlutusDataNode, PlutusDataNode]> = [];
+  if (includeAdaIfPositive && lovelace > 0n) {
+    policyMapEntries.push([
+      pdBytes(EMPTY_BYTES),
+      pdMap([[pdBytes(EMPTY_BYTES), pdInt(lovelace)]]),
+    ]);
+  }
+
+  const byPolicy = new Map<string, Map<string, bigint>>();
+  for (const item of multiAssets) {
+    if (item.qty === 0n) continue;
+    const pid = item.pid.toLowerCase();
+    const name = item.name.toLowerCase();
+    let inner = byPolicy.get(pid);
+    if (!inner) {
+      inner = new Map<string, bigint>();
+      byPolicy.set(pid, inner);
+    }
+    inner.set(name, (inner.get(name) ?? 0n) + item.qty);
+  }
+
+  const sortedPids = [...byPolicy.keys()].sort(compareLexBytes);
+  for (const pid of sortedPids) {
+    const inner = byPolicy.get(pid)!;
+    const sortedNames = [...inner.keys()]
+      .filter((name) => inner.get(name)! !== 0n)
+      .sort(compareLexBytes);
+    if (sortedNames.length === 0) continue;
+    const assetPairs: Array<[PlutusDataNode, PlutusDataNode]> = sortedNames.map(
+      (name) => [pdBytes(hexToBytes(name)), pdInt(inner.get(name)!)]
+    );
+    policyMapEntries.push([pdBytes(hexToBytes(pid)), pdMap(assetPairs)]);
+  }
+
+  return pdMap(policyMapEntries);
+}
+
+function encodeDatumFromCst(out: Serialization.TransactionOutput): PlutusDataNode {
   const d = out.datum();
-  if (!d) return Uint8Array.of(0);
+  if (!d) return pdConstr(0, []);
   const dh = d.asDataHash();
-  if (dh) {
-    return concatBytes(Uint8Array.of(1), hexToBytes(dh));
-  }
+  if (dh) return pdConstr(1, [pdBytes(hexToBytes(dh))]);
   const inline = d.asInlineData();
-  if (inline) {
-    const cborBytes = hexToBytes(inline.toCbor());
-    const hash = blake2b(cborBytes, { dkLen: 32 });
-    return concatBytes(Uint8Array.of(2), hash);
+  if (inline) return pdConstr(2, [plutusDataFromCst(inline)]);
+  return pdConstr(0, []);
+}
+
+function encodeRefScriptOptFromHex(scriptRefHex?: string): PlutusDataNode {
+  if (!scriptRefHex) return PD_NONE;
+  const normalized = scriptRefHex.trim().toLowerCase();
+  if (/^[0-9a-f]{56}$/.test(normalized)) {
+    return pdSome(pdBytes(hexToBytes(normalized)));
   }
-  return Uint8Array.of(0);
+  const script = Serialization.Script.fromCbor(
+    normalized as Parameters<typeof Serialization.Script.fromCbor>[0]
+  );
+  return pdSome(pdBytes(hexToBytes(script.hash())));
+}
+
+function encodeOutputNodeFromCst(
+  out: Serialization.TransactionOutput,
+  overrideLovelace?: bigint
+): PlutusDataNode {
+  const val = out.amount();
+  const lovelace = overrideLovelace ?? val.coin();
+  const entries: MultiAssetEntry[] = [];
+  const multiAsset = val.multiasset();
+  if (multiAsset && multiAsset.size > 0) {
+    for (const [assetId, qty] of multiAsset.entries()) {
+      if (qty === 0n) continue;
+      entries.push({
+        pid: Cardano.AssetId.getPolicyId(assetId),
+        name: Cardano.AssetId.getAssetName(assetId),
+        qty,
+      });
+    }
+  }
+  const refScript = out.scriptRef();
+  const refOpt = refScript
+    ? pdSome(pdBytes(hexToBytes(refScript.hash())))
+    : PD_NONE;
+
+  return pdConstr(0, [
+    encodeAddressData(out.address()),
+    encodeValueData(lovelace, entries, true),
+    encodeDatumFromCst(out),
+    refOpt,
+  ]);
+}
+
+function encodeOutputNodeFromMeshUtxo(utxo: UTxO): PlutusDataNode {
+  let lovelace = 0n;
+  const entries: MultiAssetEntry[] = [];
+  for (const a of utxo.output.amount) {
+    if (a.unit === "lovelace") {
+      lovelace += BigInt(a.quantity);
+    } else {
+      entries.push({
+        pid: a.unit.slice(0, 56),
+        name: a.unit.slice(56),
+        qty: BigInt(a.quantity),
+      });
+    }
+  }
+
+  let datumNode: PlutusDataNode;
+  if (utxo.output.plutusData) {
+    const pd = Serialization.PlutusData.fromCbor(
+      utxo.output.plutusData as Parameters<typeof Serialization.PlutusData.fromCbor>[0]
+    );
+    datumNode = pdConstr(2, [plutusDataFromCst(pd)]);
+  } else if (utxo.output.dataHash) {
+    datumNode = pdConstr(1, [pdBytes(hexToBytes(utxo.output.dataHash))]);
+  } else {
+    datumNode = pdConstr(0, []);
+  }
+
+  const addr = Cardano.Address.fromString(utxo.output.address);
+  if (!addr) {
+    throw new Error(`Invalid address on resolved UTxO: ${utxo.output.address}`);
+  }
+
+  return pdConstr(0, [
+    encodeAddressData(addr),
+    encodeValueData(lovelace, entries, true),
+    datumNode,
+    encodeRefScriptOptFromHex(utxo.output.scriptRef),
+  ]);
+}
+
+interface PrecomputedTxBodyParts {
+  baseFee: bigint;
+  outputObjects: Serialization.TransactionOutput[];
+  inputsSer: Uint8Array;
+  mintSer: Uint8Array;
+  validitySer: Uint8Array;
+  withdrawalsSer: Uint8Array;
+  certsSer: Uint8Array;
+}
+
+function precomputeTxBodyParts(
+  txCborHex: string,
+  resolvedInputs: UTxO[],
+  network: Network
+): PrecomputedTxBodyParts {
+  const tx = Serialization.Transaction.fromCbor(
+    txCborHex as Serialization.TxCBOR
+  );
+  const body = tx.body();
+
+  const utxoMap = new Map<string, UTxO>();
+  for (const u of resolvedInputs) {
+    utxoMap.set(`${u.input.txHash.toLowerCase()}#${u.input.outputIndex}`, u);
+  }
+
+  const sortedInputs = [...body.inputs().toCore()].sort((a, b) => {
+    const cmp = compareLexBytes(a.txId, b.txId);
+    return cmp !== 0 ? cmp : a.index - b.index;
+  });
+
+  const inputNodes: PlutusDataNode[] = sortedInputs.map((inp) => {
+    const key = `${inp.txId.toLowerCase()}#${inp.index}`;
+    const resolved = utxoMap.get(key);
+    if (!resolved) {
+      throw new Error(
+        `Missing resolved UTxO for spent input ${key} in computeTxSigHashFromCbor`
+      );
+    }
+    const outRefNode = pdConstr(0, [
+      pdBytes(hexToBytes(inp.txId)),
+      pdInt(inp.index),
+    ]);
+    return pdConstr(0, [outRefNode, encodeOutputNodeFromMeshUtxo(resolved)]);
+  });
+  const inputsSer = serialisePlutusData(pdList(inputNodes));
+
+  const mintEntries: MultiAssetEntry[] = [];
+  const mint = body.mint();
+  if (mint && mint.size > 0) {
+    for (const [assetId, qty] of mint.entries()) {
+      if (qty === 0n) continue;
+      mintEntries.push({
+        pid: Cardano.AssetId.getPolicyId(assetId),
+        name: Cardano.AssetId.getAssetName(assetId),
+        qty,
+      });
+    }
+  }
+  const mintSer = serialisePlutusData(encodeValueData(0n, mintEntries, false));
+
+  const slotConfig = SLOT_CONFIG_NETWORK[network];
+  const slotToPosixMs = (slot: bigint): bigint =>
+    BigInt(slotConfig.zeroTime) +
+    (slot - BigInt(slotConfig.zeroSlot)) * BigInt(slotConfig.slotLength);
+
+  const validityStart = body.validityStartInterval();
+  const loBound =
+    validityStart === undefined
+      ? pdConstr(0, [pdConstr(0, []), PD_TRUE])
+      : pdConstr(0, [
+          pdConstr(1, [pdInt(slotToPosixMs(BigInt(validityStart)))]),
+          PD_TRUE,
+        ]);
+
+  const ttl = body.ttl();
+  const hiBound =
+    ttl === undefined
+      ? pdConstr(0, [pdConstr(2, []), PD_TRUE])
+      : pdConstr(0, [
+          pdConstr(1, [pdInt(slotToPosixMs(BigInt(ttl)))]),
+          PD_FALSE,
+        ]);
+
+  const validitySer = serialisePlutusData(pdConstr(0, [loBound, hiBound]));
+
+  const wEntries: Array<{ cred: Cardano.Credential; coin: bigint }> = [];
+  const withdrawals = body.withdrawals();
+  if (withdrawals && withdrawals.size > 0) {
+    for (const [account, coin] of withdrawals.entries()) {
+      const cred = Cardano.Address.fromBech32(String(account))
+        .asReward()
+        ?.getPaymentCredential();
+      if (!cred) {
+        throw new Error(`Invalid reward account in withdrawals: ${String(account)}`);
+      }
+      wEntries.push({ cred, coin: BigInt(coin) });
+    }
+    wEntries.sort((a, b) => {
+      const aRank = a.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
+      const bRank = b.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
+      if (aRank !== bRank) return aRank - bRank;
+      return compareLexBytes(a.cred.hash, b.cred.hash);
+    });
+  }
+  const withdrawalsSer = serialisePlutusData(
+    pdMap(wEntries.map((e) => [encodeCredentialData(e.cred), pdInt(e.coin)]))
+  );
+
+  const certNodes: PlutusDataNode[] = [];
+  const certs = body.certs();
+  if (certs && certs.size() > 0) {
+    for (const cert of certs.values()) {
+      certNodes.push(encodeCertificateData(cert));
+    }
+  }
+  const certsSer = serialisePlutusData(pdList(certNodes));
+
+  return {
+    baseFee: body.fee(),
+    outputObjects: body.outputs(),
+    inputsSer,
+    mintSer,
+    validitySer,
+    withdrawalsSer,
+    certsSer,
+  };
+}
+
+function finalizeTxSigHash(
+  policyBytes: Uint8Array,
+  nonceBytes: Uint8Array,
+  fee: bigint,
+  parts: PrecomputedTxBodyParts,
+  outputsSer: Uint8Array
+): Uint8Array {
+  const h0 = blake2b(concatBytes(policyBytes, nonceBytes, uint64BE(fee)), {
+    dkLen: 32,
+  });
+  const h1 = blake2b(concatBytes(h0, parts.inputsSer), { dkLen: 32 });
+  const h2 = blake2b(concatBytes(h1, outputsSer), { dkLen: 32 });
+  const h3 = blake2b(concatBytes(h2, parts.mintSer), { dkLen: 32 });
+  const h4 = blake2b(concatBytes(h3, parts.validitySer), { dkLen: 32 });
+  const h5 = blake2b(concatBytes(h4, parts.withdrawalsSer), { dkLen: 32 });
+  return blake2b(concatBytes(h5, parts.certsSer), { dkLen: 32 });
 }
 
 /**
@@ -571,160 +1029,135 @@ export function computeTxSigHashFromCbor(
   nftPolicyIdHex: string,
   nonce: number,
   txCborHex: string,
+  resolvedInputs: UTxO[],
   network: Network = "preprod"
 ): string {
   const policyBytes = assertHexBytes(nftPolicyIdHex, 28, "nftPolicyId");
-  const tx = Serialization.Transaction.fromCbor(
-    txCborHex as Serialization.TxCBOR
+  const nonceBytes = uint32BE(nonce);
+  const parts = precomputeTxBodyParts(txCborHex, resolvedInputs, network);
+  const outputsSer = serialisePlutusData(
+    pdList(parts.outputObjects.map((o) => encodeOutputNodeFromCst(o)))
   );
-  const body = tx.body();
+  return bytesToHex(
+    finalizeTxSigHash(policyBytes, nonceBytes, parts.baseFee, parts, outputsSer)
+  );
+}
 
-  // h0 = blake2b_256(nft_policy_id || uint32BE(nonce) || uint64BE(fee))
-  let h: Uint8Array = blake2b(
-    concatBytes(policyBytes, uint32BE(nonce), uint64BE(body.fee())),
-    { dkLen: 32 }
+export interface FeeGrindResult {
+  fee: bigint;
+  txSigHash: string;
+  verifySteps: number;
+  attempts: number;
+  changeOutputIndex: number;
+  didGrind: boolean;
+}
+
+/**
+ * Grind the transaction fee upward by 1 lovelace at a time (deducting the exact
+ * delta from an un-datumed change output to preserve Cardano value balance) until
+ * the resulting digest requires `<= maxVerifySteps` (default 405) WOTS+ hash steps on-chain.
+ */
+export function grindFeeForWotsSteps(params: {
+  nftPolicyIdHex: string;
+  nonce: number;
+  draftTxCborHex: string;
+  resolvedInputs: UTxO[];
+  network?: Network;
+  changeAddress: string;
+  minExtraFee?: bigint;
+  maxVerifySteps?: number;
+  maxAttempts?: number;
+  minChangeLovelace?: bigint;
+}): FeeGrindResult {
+  const network = params.network ?? "preprod";
+  const minExtraFee = params.minExtraFee ?? 0n;
+  const maxVerifySteps = params.maxVerifySteps ?? DEFAULT_WOTS_MAX_VERIFY_STEPS;
+  const maxAttempts = params.maxAttempts ?? 4000;
+  const minChangeLovelace = params.minChangeLovelace ?? 1_500_000n;
+
+  const policyBytes = assertHexBytes(params.nftPolicyIdHex, 28, "nftPolicyId");
+  const nonceBytes = uint32BE(params.nonce);
+  const parts = precomputeTxBodyParts(
+    params.draftTxCborHex,
+    params.resolvedInputs,
+    network
   );
 
-  // Inputs sorted by (transactionId, index) matching Cardano ledger Set ordering
-  const inputs = [...body.inputs().toCore()].sort((a, b) => {
-    const cmp = compareLexBytes(a.txId, b.txId);
-    return cmp !== 0 ? cmp : a.index - b.index;
-  });
-  for (const inp of inputs) {
-    h = blake2b(
-      concatBytes(h, hexToBytes(inp.txId), uint32BE(inp.index)),
-      { dkLen: 32 }
+  // Pick the last plain change output matching changeAddress (no inline datum, no scriptRef)
+  let changeIdx = -1;
+  let baseChangeLovelace = 0n;
+  for (let i = parts.outputObjects.length - 1; i >= 0; i -= 1) {
+    const out = parts.outputObjects[i]!;
+    if (
+      out.address().toBech32() === params.changeAddress &&
+      !out.datum()?.asInlineData() &&
+      !out.scriptRef()
+    ) {
+      const coin = out.amount().coin();
+      if (coin >= minChangeLovelace + minExtraFee + 16n) {
+        changeIdx = i;
+        baseChangeLovelace = coin;
+        break;
+      }
+    }
+  }
+
+  const baseNodes = parts.outputObjects.map((o) => encodeOutputNodeFromCst(o));
+  if (changeIdx < 0) {
+    const outputsSer = serialisePlutusData(pdList(baseNodes));
+    const h = finalizeTxSigHash(
+      policyBytes,
+      nonceBytes,
+      parts.baseFee,
+      parts,
+      outputsSer
     );
+    return {
+      fee: parts.baseFee,
+      txSigHash: bytesToHex(h),
+      verifySteps: computeWotsVerifySteps(h),
+      attempts: 0,
+      changeOutputIndex: -1,
+      didGrind: false,
+    };
   }
 
-  // Outputs in exact body order
-  const initAssetsAcc = blake2b(UTF8.encode("ASSETS"), { dkLen: 32 });
-  for (const out of body.outputs()) {
-    const credBytes = encodeOutputCredentials(out.address());
-    const val = out.amount();
-    const lovelaceBytes = uint64BE(val.coin());
+  const availableSlack = baseChangeLovelace - minChangeLovelace - minExtraFee;
+  const cappedAttempts = Number(
+    availableSlack < BigInt(maxAttempts) ? availableSlack + 1n : BigInt(maxAttempts)
+  );
 
-    let assetAcc: Uint8Array = initAssetsAcc;
-    const multiAsset = val.multiasset();
-    if (multiAsset && multiAsset.size > 0) {
-      const entries: Array<{ pid: string; name: string; qty: bigint }> = [];
-      for (const [assetId, qty] of multiAsset.entries()) {
-        if (qty === 0n) continue;
-        const pid = Cardano.AssetId.getPolicyId(assetId);
-        const name = Cardano.AssetId.getAssetName(assetId);
-        entries.push({ pid, name, qty });
-      }
-      entries.sort((a, b) => {
-        const pCmp = compareCanonicalCborBytes(a.pid, b.pid);
-        return pCmp !== 0 ? pCmp : compareCanonicalCborBytes(a.name, b.name);
-      });
-      for (const item of entries) {
-        const entryBytes = concatBytes(
-          hexToBytes(item.pid),
-          hexToBytes(item.name),
-          uint64BE(item.qty)
-        );
-        assetAcc = blake2b(concatBytes(assetAcc, entryBytes), { dkLen: 32 });
-      }
-    }
+  let best: FeeGrindResult | undefined;
+  const workingNodes = [...baseNodes];
+  const changeOut = parts.outputObjects[changeIdx]!;
 
-    const datumBytes = encodeOutputDatum(out);
-    h = blake2b(
-      concatBytes(h, credBytes, lovelaceBytes, assetAcc, datumBytes),
-      { dkLen: 32 }
+  for (let i = 0; i < cappedAttempts; i += 1) {
+    const delta = minExtraFee + BigInt(i);
+    const fee = parts.baseFee + delta;
+    workingNodes[changeIdx] = encodeOutputNodeFromCst(
+      changeOut,
+      baseChangeLovelace - delta
     );
-  }
+    const outputsSer = serialisePlutusData(pdList(workingNodes));
+    const h = finalizeTxSigHash(policyBytes, nonceBytes, fee, parts, outputsSer);
+    const steps = computeWotsVerifySteps(h);
 
-  // Mint entries sorted canonically by (policyId, assetName)
-  const mint = body.mint();
-  if (mint && mint.size > 0) {
-    const entries: Array<{ pid: string; name: string; qty: bigint }> = [];
-    for (const [assetId, qty] of mint.entries()) {
-      if (qty === 0n) continue;
-      const pid = Cardano.AssetId.getPolicyId(assetId);
-      const name = Cardano.AssetId.getAssetName(assetId);
-      entries.push({ pid, name, qty });
+    if (!best || steps < best.verifySteps) {
+      best = {
+        fee,
+        txSigHash: bytesToHex(h),
+        verifySteps: steps,
+        attempts: i + 1,
+        changeOutputIndex: changeIdx,
+        didGrind: true,
+      };
     }
-    entries.sort((a, b) => {
-      const pCmp = compareCanonicalCborBytes(a.pid, b.pid);
-      return pCmp !== 0 ? pCmp : compareCanonicalCborBytes(a.name, b.name);
-    });
-    for (const item of entries) {
-      const signByte = item.qty >= 0n ? 1 : 0;
-      const absQty = item.qty >= 0n ? item.qty : -item.qty;
-      h = blake2b(
-        concatBytes(
-          h,
-          hexToBytes(item.pid),
-          hexToBytes(item.name),
-          Uint8Array.of(signByte),
-          uint64BE(absQty)
-        ),
-        { dkLen: 32 }
-      );
+    if (steps <= maxVerifySteps) {
+      return best;
     }
   }
 
-  // Validity range: slot bounds converted to POSIX ms matching Plutus V3 ValidityRange
-  const slotConfig = SLOT_CONFIG_NETWORK[network];
-  const slotToPosixMs = (slot: bigint): bigint =>
-    BigInt(slotConfig.zeroTime) +
-    (slot - BigInt(slotConfig.zeroSlot)) * BigInt(slotConfig.slotLength);
-
-  const validityStart = body.validityStartInterval();
-  const loBytes =
-    validityStart === undefined
-      ? Uint8Array.of(0)
-      : concatBytes(
-          Uint8Array.of(1),
-          uint64BE(slotToPosixMs(BigInt(validityStart)))
-        );
-
-  const ttl = body.ttl();
-  const hiBytes =
-    ttl === undefined
-      ? Uint8Array.of(0)
-      : concatBytes(Uint8Array.of(1), uint64BE(slotToPosixMs(BigInt(ttl))));
-
-  h = blake2b(concatBytes(h, loBytes, hiBytes), { dkLen: 32 });
-
-  // Withdrawals sorted in Plutus V3 Ord Credential order: Script before VerificationKey, then hash
-  const withdrawals = body.withdrawals();
-  if (withdrawals && withdrawals.size > 0) {
-    const entries: Array<{ cred: Cardano.Credential; coin: bigint }> = [];
-    for (const [account, coin] of withdrawals.entries()) {
-      const cred = Cardano.Address.fromBech32(String(account))
-        .asReward()
-        ?.getPaymentCredential();
-      if (!cred) {
-        throw new Error(`Invalid reward account in withdrawals: ${String(account)}`);
-      }
-      entries.push({ cred, coin: BigInt(coin) });
-    }
-    entries.sort((a, b) => {
-      const aRank = a.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
-      const bRank = b.cred.type === Cardano.CredentialType.ScriptHash ? 0 : 1;
-      if (aRank !== bRank) return aRank - bRank;
-      return compareLexBytes(a.cred.hash, b.cred.hash);
-    });
-    for (const item of entries) {
-      h = blake2b(
-        concatBytes(h, encodeCredential(item.cred), uint64BE(item.coin)),
-        { dkLen: 32 }
-      );
-    }
-  }
-
-  // Certificates in exact tx body order
-  const certs = body.certs();
-  if (certs && certs.size() > 0) {
-    for (const cert of certs.values()) {
-      const certBytes = encodeCertificate(cert);
-      h = blake2b(concatBytes(h, certBytes), { dkLen: 32 });
-    }
-  }
-
-  return bytesToHex(h);
+  return best!;
 }
 
 export function encodePqWalletDatum(datum: PqWalletDatumModel): Data {

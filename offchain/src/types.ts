@@ -108,6 +108,8 @@ export interface TxActionOptions {
   invalidHereafter?: number;
   /** Optional staking reward withdrawal amount in lovelace (must match reward account balance). */
   withdrawLovelace?: string;
+  /** Optional upper bound on on-chain WOTS+ verification hash steps (defaults to 405 via fee-grinding). */
+  maxVerifySteps?: number;
   exUnits?: {
     spend?: Budget;
     withdraw?: Budget;

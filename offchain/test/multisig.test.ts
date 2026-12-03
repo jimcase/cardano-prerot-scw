@@ -233,6 +233,8 @@ describe("Phase B Post-Quantum Multisig WOTS+ SDK & Scalus Verification", () => 
     });
     expect(frozen0.stage).toBe("sign");
     expect(frozen0.txSigHash).toHaveLength(64);
+    expect(frozen0.verifySteps).toBeDefined();
+    expect(frozen0.verifySteps!).toBeLessThanOrEqual(405);
 
     // Parallel WOTS+ signing by #0 and #2
     const sig0 = MultisigPqWallet.signProposal(frozen0, key0, 0);
@@ -250,7 +252,7 @@ describe("Phase B Post-Quantum Multisig WOTS+ SDK & Scalus Verification", () => 
     const tx0Eval = await localEval.evaluateTx(tx0Res.signedTx);
     const reward0 = tx0Eval.find((a) => a.tag === "REWARD")!;
     console.log(
-      `[Scalus 2-of-3] bytes=${tx0Res.signedTx.length / 2}, fee=${frozen0.frozenFee}, REWARD mem=${reward0.budget.mem}, steps=${reward0.budget.steps}`
+      `[Scalus 2-of-3] bytes=${tx0Res.signedTx.length / 2}, fee=${frozen0.frozenFee}, verifySteps=${frozen0.verifySteps}, REWARD mem=${reward0.budget.mem}, steps=${reward0.budget.steps}`
     );
     expect(reward0.budget.mem).toBeLessThan(14_000_000);
     expect(reward0.budget.steps).toBeLessThan(10_000_000_000);

@@ -20,6 +20,7 @@ import {
   WOTS_SIG_LENGTH,
   WotsKeyManager,
   computeTxSigHashFromCbor,
+  computeWotsVerifySteps,
   createLocalEvaluator,
   decodePqWalletDatum,
   derivePqWalletScripts,
@@ -27,6 +28,7 @@ import {
   deriveWotsTxSalt,
   encodePqWalletDatum,
   encodeWalletDatum,
+  serialisePlutusData,
   verifyWotsSignature,
 } from "../src/index.js";
 
@@ -37,9 +39,38 @@ const TEST_POLICY = "910fdb30ddc0373233281df50279369efe15a56bff1003d6cdc1245c";
 const FIXED_V1_BUDGET: Budget = { mem: 500_000, steps: 200_000_000 };
 
 describe("Phase 4 Post-Quantum WOTS+ SDK & Scalus Verification", () => {
-  it("matches Aiken derive_tx_salt vector and round-trips PqWalletDatum", () => {
+  it("matches Aiken derive_tx_salt vector, canonical serialisePlutusData CBOR rules, and round-trips PqWalletDatum", () => {
     const saltHex = bytesToHex(deriveWotsTxSalt(TEST_POLICY, 0));
     expect(saltHex).toBe("37e19869140435771c99c695235a4910");
+
+    // Verify canonical PlutusCore.Data.encodeData rules (empty list 0x80, definite map 0xa1,
+    // constr tag 121 + indefinite fields 0x9f..0xff, >64B chunked bytestring 0x5f..0xff)
+    expect(bytesToHex(serialisePlutusData({ type: "list", items: [] }))).toBe("80");
+    expect(
+      bytesToHex(
+        serialisePlutusData({
+          type: "map",
+          entries: [[{ type: "int", value: 1n }, { type: "int", value: 2n }]],
+        })
+      )
+    ).toBe("a10102");
+    expect(
+      bytesToHex(
+        serialisePlutusData({
+          type: "constr",
+          index: 0n,
+          fields: [{ type: "int", value: 7n }],
+        })
+      )
+    ).toBe("d8799f07ff");
+    expect(
+      bytesToHex(
+        serialisePlutusData({
+          type: "bytes",
+          value: new Uint8Array(65).fill(0xab),
+        })
+      )
+    ).toBe(`5f5840${"ab".repeat(64)}41abff`);
 
     const pkRoot = "aa".repeat(32);
     const cbor = serializeData(
@@ -270,14 +301,21 @@ describe("Phase 4 Post-Quantum WOTS+ SDK & Scalus Verification", () => {
     expect(rewardEval!.budget.mem).toBeLessThan(4_000_000);
     expect(rewardEval!.budget.steps).toBeLessThan(1_500_000_000);
 
-    // Deterministic digest check (with network matching validity_range slots)
+    // Deterministic digest check (with resolved inputs + network matching validity_range slots)
+    const spendInputs = await provider.fetchAddressUTxOs(pqConfig.walletAddress);
     const txHashCheck = computeTxSigHashFromCbor(
       pqConfig.nftPolicyId,
       0,
       pqSpendRes.unsignedTx,
+      spendInputs,
       "preprod"
     );
     expect(txHashCheck).toHaveLength(64);
+    const verifySteps = computeWotsVerifySteps(txHashCheck);
+    expect(verifySteps).toBeLessThanOrEqual(405);
+    console.log(
+      `[Scalus v2 single-sig] bytes=${pqSpendRes.signedTx!.length / 2}, fee=${parsedPqTx.body().fee()}, verifySteps=${verifySteps}, REWARD mem=${rewardEval!.budget.mem}, steps=${rewardEval!.budget.steps}`
+    );
 
     // 3. Evaluate hardened PQ Close (burning Thread NFT + validity_range + tight ExUnits) via Scalus
     const pqCloseRes = await pqWallet.closeWallet(

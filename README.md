@@ -74,9 +74,9 @@
 
 ### Phase 4 WOTS+ Post-Quantum Design (`onchain/lib/prerot/wots.ak` & `validators/wallet_pq.ak`)
 
-- **Parameters**: Winternitz `w = 16`, `n = 32` bytes (Blake2b-256), `len1 = 64` message nibbles + `len2 = 3` checksum nibbles = `67` chains (`2,144`-byte signature).
+- **Parameters**: Winternitz `w = 16`, `n = 32` bytes (Blake2b-256), `len1 = 64` message nibbles + `len2 = 3` checksum nibbles = `67` chains (`2,144`-byte signature). Compact compiled sizes: **`2,119` bytes** (`wallet_pq.ak`) and **`2,768` bytes** (`wallet_multisig_pq.ak`).
 - **Per-tx Salt**: `derive_tx_salt(nft_policy_id, nonce)` = 16-byte prefix of `blake2b_256(nft_policy_id || uint32BE(nonce))`.
-- **Cycle-Free Hardened Signing Digest (`compute_tx_sig_hash`)**: Computed strictly over `(nft_policy_id, nonce, fee, sorted inputs, outputs, sorted mint, validity_range, sorted withdrawals, certificates)` — avoiding the circular dependency between `redeemer` and `script_data_hash` while eliminating malleability on TTL slots, stake withdrawals, or certificates. The off-chain `PqPreRotWallet` runs a deterministic 2-pass build (2,144-byte zero placeholder -> sign exact digest -> rebuild with real signature & verify digest invariance) combined with `createFixedBudgetEvaluator` and automatic Scalus `ExUnits` tightening (`~1.15x` safety margin), cutting live WOTS+ fees by **71.3%** (`2.060554 tADA` -> `0.591871 tADA`).
+- **Native `builtin.serialise_data` Signing Digest & WOTS+ Fee-Grinding (`compute_tx_sig_hash`)**: Hashes all ledger-fixed Plutus V3 fields (`nft_policy_id`, `nonce`, `fee`, `inputs`, `outputs`, `mint`, `validity_range`, `withdrawals`, `certificates`) directly via native `builtin.serialise_data(...)` paired with canonical `PlutusCore.Data.encodeData` serialization (`serialisePlutusData` off-chain), avoiding `script_data_hash` circular dependencies while eliminating malleability on TTL slots, stake withdrawals, or certificates. Off-chain `PqPreRotWallet` & `MultisigPqWallet` pair this with **1-lovelace WOTS+ fee-grinding** (`grindFeeForWotsSteps`, capping on-chain verification hashes at **`<= 405` chain steps** in milliseconds), cutting single-sig `REWARD` memory to **`2.02M` mem (`0.54 tADA` fee)** and `2-of-3` multisig `REWARD` memory to **`4.08M` mem (`0.85 tADA` on Preprod)**.
 - **Zero Ed25519 Wallet Keys**: `wallet_pq.ak` requires **0** `extra_signatories` from the wallet itself.
 
 ### On-Chain Multisig WOTS+ (2-of-3 / 3-of-5) (`onchain/validators/wallet_multisig_pq.ak`)
@@ -449,6 +449,13 @@ When modifying components under `web/`, validate the following flows on `http://
 | **B (Multisig 2/3)** | `Spend #1 (#0+#2)` (`tx_nonce 0 -> 1`, `signer_nonces=[1,0,1]`) | `254d63bb6c136710f418b61ba9e6e2e9d4779caf73ac5a1550f5e9ea9eaa4563` |
 | **B (Multisig 2/3)** | `Spend #2 (#1+#2)` cross-rotation (`[1,1,2]` + zero-state recovery) | `69d69e4caf4e88538aa34261d0d62681eb0dc9ccea7e67a7bee202e7240cc61d` |
 | **B (Multisig 2/3)** | `MultisigClose (#0+#1)` (burn NFT + sweep funds, `0` holders) | `2c5f35f93910b717ca145e3e8b197b3c162f4c753e009ea094852164f7538175` |
+| **Opt (v2 Staking)** | `initVault()` (`serialise_data`, `5,536 B`, Policy `3460d103...`) | `0230d8141672ac4e72e9c6381d20ed9c4d50df5322c7e88166d76ad2ecd9e733` |
+| **Opt (v2 Staking)** | `delegateStake()` SPO + `AlwaysAbstain` (`<=405`-step grind) | `971d93b6f412d8c0756a89b8b90f421e2900eb56f5fbc72b89bc9c038350360d` |
+| **Opt (v2 Staking)** | `PqClose()` cleanup (`0` Thread NFT holders) | `242d4194be6cf44ab3d952c407cef0dbeb34a7d86d052678275b0ba8256709ad` |
+| **Opt (Multisig 2/3)** | `initMultisigVault()` (`6,923 B`, Policy `f4424577...`) | `9a4166fa7f68f0f1ab0955bda6dac36d2fa684574cde21bafdf4f664ece11db9` |
+| **Opt (Multisig 2/3)** | `Spend #1 (#0+#2)` (`serialise_data` + `<=405`-step grind) | `170467d48eea313b790d0c02982cc2ba299baedb9fa55553a8bf2f921ed64382` |
+| **Opt (Multisig 2/3)** | `Spend #2 (#1+#2)` cross-rotation + recovery (`[1,1,2]`) | `344f92422b247eb5a00b0b36eee6c43c200ee2442ca192c4999a4f706dc4e167` |
+| **Opt (Multisig 2/3)** | `MultisigClose (#0+#1)` (`0` Thread NFT holders) | `b9bbf9071597d5f56aaa445b3e86209cc5a18f3caadb0f4ea06394def8378100` |
 
 ### Benchmarks on Live Preprod & Local Scalus VM
 
@@ -458,16 +465,16 @@ When modifying components under `web/`, validate the following flows on `http://
 | **v1 8-UTxO Multi-Asset Batch** | `9` spend + `1` withdraw | `1,419 B` | `0.310600` | Sends `12 tADA + 600 PREROT_TEST`, keeps `400 PREROT_TEST` |
 | **v1 Full `Close` (Burn + Deregister)** | `2` spend + `1` withdraw + `1` mint + `1` cert | `1,298 B` | `0.257772` | `0` SCW UTxOs left, `0` Thread NFT holders, 2 tADA refunded |
 | **v2 WOTS+ Baseline (`NOOP` budget)** | `2` spend (`5.83M` mem) + `1` reward (`5.83M` mem) | `3,006 B` | `2.060554` | Functional before `ExUnits` tightening |
-| **v2 WOTS+ Hardened Cycle 1 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,024,298 mem / 1.00B cpu`) | `3,013 B` | `0.591871` | **-71.3% fee** via `createFixedBudgetEvaluator` + `invalidHereafter` |
-| **v2 WOTS+ Hardened Cycle 2 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,300,000 mem / 1.15B cpu`) | `3,013 B` | `0.618278` | Verified on Preprod + zero-state recovery at `nonce = 2` |
-| **v2 WOTS+ `initVault` (1-Tx Deploy)** | `1` mint + `1` cert + RefScript output | `7,808 B` | `0.503008` | Full PQ Vault + stake reg + RefScript in 1 tx |
-| **v2 WOTS+ `delegateStake` (SPO + DRep)** | `2` spend (`42,846 mem`) + `2` cert (`30,479 mem`) + `1` reward (`3,032,009 mem`) | `3,085 B` | `0.600729` | Active SPO `pool1wn6a6f23...` + `drep_always_abstain` verified in Blockfrost |
+| **v2 WOTS+ Hardened Cycle 1 (legacy digest)** | `2` spend (`42,846 mem`) + `1` reward (`3,024,298 mem / 1.00B cpu`) | `3,013 B` | `0.591871` | Pre-`serialise_data` baseline (`-71.3%` vs NOOP) |
+| **v2 WOTS+ `initVault` (`serialise_data`, Preprod)** | `1` mint + `1` cert + RefScript output | `5,536 B` | `0.403040` | Down from `7,808 B / 0.503008 tADA` (`-29%` bytes) |
+| **v2 WOTS+ `spendAndRotate` (`serialise_data` + grind, Scalus)** | `2` spend + `1` reward (`2,017,030 mem / 780M cpu`) | `3,020 B` | `0.535978` | `verifySteps=390` (`<= 405`), `-33%` mem vs legacy digest |
+| **v2 WOTS+ `delegateStake` SPO+DRep (Preprod)** | `2` spend (`42,846 mem`) + `2` cert (`30,479 mem`) + `1` reward (`2,450,000 mem`) | `3,085 B` | `0.543992` | Down from `0.600729 tADA`; active SPO + `drep_always_abstain` |
 | **v2 WOTS+ Hardened `PqClose` (TTL)** | `2` spend + `1` mint (`32,233 mem`) + `1` reward (`2,712,180 mem / 888.65M cpu`) | `3,244 B` | `0.578257` | Thread NFT burned, `0` holders, full Vault sweep |
-| **v3 Multisig `2-of-3` `initMultisigVault` (Preprod)** | `1` mint + `1` cert + RefScript output | `9,193 B` | `0.563931` | Full `2-of-3` Multisig Vault + stake reg + RefScript in 1 tx |
-| **v3 Multisig `2-of-3` `Spend #1 (#0+#2)` (Preprod)** | `2` spend + `1` reward (`4,972,812 mem / 1.64B cpu`) | `5,360 B` | `0.975287` | Rotates `#0+#2` only (`signer_nonces=[1,0,1]`) via RefScript |
-| **v3 Multisig `2-of-3` `Spend #2 (#1+#2)` (Preprod)** | `2` spend + `1` reward (`4,785,432 mem / 1.58B cpu`) | `5,360 B` | `0.975287` | Cross-rotation (`[1,1,2]`) + zero-state recovery (`#0:n1,#1:n1,#2:n2`) |
-| **v3 Multisig `2-of-3` `MultisigClose` (Preprod)** | `2` spend + `1` mint + `1` cert + `1` reward (`#0+#1`) | `5,475 B` | `0.995420` | Thread NFT burned, `0` holders, full sweep back |
-| **v3 Multisig `3-of-5` Spend (Local Scalus VM, inline)** | `2` spend + `1` reward (`7,242,768 mem / 2.39B cpu`) | `11,490 B` | `1.423466` | Measured in `multisig.test.ts` without RefScript (safe headroom under Cardano limits) |
+| **v3 Multisig `2-of-3` `initMultisigVault` (Preprod)** | `1` mint + `1` cert + RefScript output | `6,923 B` | `0.464051` | Down from `9,193 B / 0.563931 tADA` (`-24.7%` bytes) |
+| **v3 Multisig `2-of-3` `Spend #1 (#0+#2)` (Preprod)** | `2` spend + `1` reward (`4,079,062 mem / 1.47B cpu`) | `5,360 B` | `0.852547` | Down from `0.975287 tADA` (`-12.6%` fee, `-18%` mem) |
+| **v3 Multisig `2-of-3` `Spend #2 (#1+#2)` (Preprod)** | `2` spend + `1` reward (`4,079,062 mem / 1.47B cpu`) | `5,360 B` | `0.852435` | Cross-rotation (`[1,1,2]`) + zero-state recovery (`#0:n1,#1:n1,#2:n2`) |
+| **v3 Multisig `2-of-3` `MultisigClose` (Preprod)** | `2` spend + `1` mint + `1` cert + `1` reward (`#0+#1`) | `5,475 B` | `0.872460` | Down from `0.995420 tADA`; `0` holders, full sweep |
+| **v3 Multisig `3-of-5` Spend (Local Scalus VM, inline)** | `2` spend + `1` reward (`5,880,656 mem / 2.06B cpu`) | `10,355 B` | `1.215705` | Down from `11,490 B / 1.423466 tADA / 7.24M mem` |
 
 ---
 

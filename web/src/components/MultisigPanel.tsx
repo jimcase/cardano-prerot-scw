@@ -742,10 +742,16 @@ export function MultisigPanel({
         throw new Error("Invalid .pqtx Multisig envelope JSON.");
       }
       if (incoming.draftTxCbor && incoming.txSigHash) {
+        if (!incoming.resolvedInputs) {
+          throw new Error(
+            "Stage 2 .pqtx envelope is missing resolvedInputs for digest verification."
+          );
+        }
         const verified = computeTxSigHashFromCbor(
           incoming.config.nftPolicyId,
           incoming.txNonce,
           incoming.draftTxCbor,
+          incoming.resolvedInputs,
           incoming.network
         );
         if (verified !== incoming.txSigHash) {

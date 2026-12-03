@@ -33,14 +33,17 @@ import {
 } from "./funding.js";
 import { PqPreRotWallet, createFixedBudgetEvaluator, type FixedBudgets } from "./pq-wallet.js";
 import {
+  DEFAULT_WOTS_MAX_VERIFY_STEPS,
   MULTISIG_PQ_VERSION,
   WOTS_SIG_LENGTH,
   WotsKeyManager,
   computeTxSigHashFromCbor,
+  computeWotsVerifySteps,
   decodeMultisigDatum,
   encodeMultisigCloseRedeemer,
   encodeMultisigDatum,
   encodeMultisigSpendAndRotateRedeemer,
+  grindFeeForWotsSteps,
   verifyMultisigWotsSignature,
   type CosignerApprovalModel,
   type CosignerStateModel,
@@ -67,8 +70,8 @@ export const ENVELOPE_FORMAT_V1 = "cardano-pq-multisig-envelope-v1";
 export function computeMultisigRewardBudget(signerCount: number): Budget {
   const m = Math.max(1, Math.min(5, Math.floor(signerCount)));
   return {
-    mem: 600_000 + m * 2_850_000,
-    steps: 150_000_000 + m * 950_000_000,
+    mem: 500_000 + m * 2_200_000,
+    steps: 200_000_000 + m * 750_000_000,
   };
 }
 
@@ -166,11 +169,13 @@ export interface MultisigEnvelopeV1 {
   commitments: CosignerCommitment[];
   approvals: CosignerApprovalModel[];
   selectedInputRefs?: OutputRef[];
+  resolvedInputs?: UTxO[];
   changeAddress?: string;
   frozenFee?: string;
   frozenBudgets?: FixedBudgets;
   draftTxCbor?: string;
   txSigHash?: string;
+  verifySteps?: number;
 }
 
 export interface MultisigSyncedState {
@@ -1083,13 +1088,27 @@ export class MultisigPqWallet {
       invalidHereafter: envelope.invalidHereafter,
     });
 
+    const spentUtxos = [synced.stateUtxo, ...selectedVaultUtxos];
+    const grind = grindFeeForWotsSteps({
+      nftPolicyIdHex: this.config.nftPolicyId,
+      nonce: envelope.txNonce,
+      draftTxCborHex: baseDraft,
+      resolvedInputs: spentUtxos,
+      network: this.network,
+      changeAddress,
+      minExtraFee: 2_500n,
+      maxVerifySteps: options?.maxVerifySteps ?? DEFAULT_WOTS_MAX_VERIFY_STEPS,
+    });
+
     const computedFee = BigInt(
       Serialization.Transaction.fromCbor(baseDraft as Serialization.TxCBOR)
         .body()
         .fee()
     );
     // Small margin guarantees pinned fee >= minFee regardless of submitter collateral index encoding
-    const frozenFee = (computedFee + 2_500n).toString();
+    const frozenFee = grind.didGrind
+      ? grind.fee.toString()
+      : (computedFee + 2_500n).toString();
 
     const frozenDraft = await this.buildTxFromEnvelopeState({
       synced,
@@ -1109,19 +1128,19 @@ export class MultisigPqWallet {
       this.config.nftPolicyId,
       envelope.txNonce,
       frozenDraft,
+      spentUtxos,
       this.network
     );
+    if (grind.didGrind && txSigHash !== grind.txSigHash) {
+      throw new Error(
+        `Multisig fee-grinding hash mismatch: expected ${grind.txSigHash}, got ${txSigHash}`
+      );
+    }
 
-    const selectedInputRefs: OutputRef[] = [
-      {
-        txHash: synced.stateUtxo.input.txHash,
-        outputIndex: synced.stateUtxo.input.outputIndex,
-      },
-      ...selectedVaultUtxos.map((u) => ({
-        txHash: u.input.txHash,
-        outputIndex: u.input.outputIndex,
-      })),
-    ];
+    const selectedInputRefs: OutputRef[] = spentUtxos.map((u) => ({
+      txHash: u.input.txHash,
+      outputIndex: u.input.outputIndex,
+    }));
 
     return {
       ...envelope,
@@ -1129,11 +1148,13 @@ export class MultisigPqWallet {
       commitments: sortedCommits,
       approvals: [],
       selectedInputRefs,
+      resolvedInputs: spentUtxos,
       changeAddress,
       frozenFee,
       frozenBudgets: budgets,
       draftTxCbor: frozenDraft,
       txSigHash,
+      verifySteps: computeWotsVerifySteps(txSigHash),
     };
   }
 
@@ -1146,9 +1167,14 @@ export class MultisigPqWallet {
     cosignerKeys: WotsKeyManager,
     signerIndex: number
   ): MultisigEnvelopeV1 {
-    if (envelope.stage !== "sign" || !envelope.draftTxCbor || !envelope.txSigHash) {
+    if (
+      envelope.stage !== "sign" ||
+      !envelope.draftTxCbor ||
+      !envelope.txSigHash ||
+      !envelope.resolvedInputs
+    ) {
       throw new Error(
-        "Proposal must be frozen at stage \"sign\" before cosigners can sign"
+        "Proposal must be frozen at stage \"sign\" with resolvedInputs before cosigners can sign"
       );
     }
 
@@ -1170,6 +1196,7 @@ export class MultisigPqWallet {
       envelope.config.nftPolicyId,
       envelope.txNonce,
       envelope.draftTxCbor,
+      envelope.resolvedInputs,
       envelope.network
     );
     if (recomputedHash !== envelope.txSigHash) {
@@ -1249,6 +1276,8 @@ export class MultisigPqWallet {
 
     return {
       ...base,
+      resolvedInputs: base.resolvedInputs ?? incoming.resolvedInputs,
+      verifySteps: base.verifySteps ?? incoming.verifySteps,
       commitments: [...commitMap.values()].sort(
         (a, b) => a.signerIndex - b.signerIndex
       ),
@@ -1362,6 +1391,7 @@ export class MultisigPqWallet {
       this.config.nftPolicyId,
       envelope.txNonce,
       unsignedTx,
+      [synced.stateUtxo, ...selectedVaultUtxos],
       this.network
     );
     if (finalSigHash !== envelope.txSigHash) {

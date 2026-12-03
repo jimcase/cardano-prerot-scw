@@ -327,21 +327,6 @@ fn mk_state_input(datum: MultisigDatum) -> Input {
   }
 }
 
-fn mk_draft_state_input() -> Input {
-  Input {
-    output_reference: state_ref(),
-    output: Output {
-      address: msig_address(),
-      value: assets.merge(
-        assets.from_lovelace(2_000_000),
-        assets.from_asset(test_policy_id, state_token_name, 1),
-      ),
-      datum: NoDatum,
-      reference_script: None,
-    },
-  }
-}
-
 fn mk_vault_input(idx: Int, lovelace: Int) -> Input {
   Input {
     output_reference: vault_ref(idx),
@@ -413,10 +398,10 @@ test multisig_2of3_cross_signer_rotation_succeeds() {
       tx_nonce: 1,
     }
 
-  let draft_tx0 =
+  let tx0 =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 10_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 10_000_000)],
       outputs: [
         mk_state_output(msig_address(), d1),
         Output {
@@ -430,7 +415,7 @@ test multisig_2of3_cross_signer_rotation_succeeds() {
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
 
-  let hash0 = compute_tx_sig_hash(test_policy_id, 0, draft_tx0)
+  let hash0 = compute_tx_sig_hash(test_policy_id, 0, tx0)
   let (sig0_0, _) =
     test_sign_digest(
       derive_multisig_signer_salt(test_policy_id, 0, 0),
@@ -444,11 +429,6 @@ test multisig_2of3_cross_signer_rotation_succeeds() {
       hash0,
     )
 
-  let tx0 =
-    Transaction {
-      ..draft_tx0,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 10_000_000)],
-    }
   let tx0_ok =
     wallet_multisig_pq.spend(test_policy_id, None, Void, vault_ref(1), tx0) && wallet_multisig_pq.withdraw(
       test_policy_id,
@@ -482,15 +462,15 @@ test multisig_2of3_cross_signer_rotation_succeeds() {
       ],
       tx_nonce: 2,
     }
-  let draft_tx1 =
+  let tx1 =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(2, 6_950_000)],
+      inputs: [mk_state_input(d1), mk_vault_input(2, 6_950_000)],
       outputs: [mk_state_output(msig_address(), d2)],
       fee: 1_050_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let hash1 = compute_tx_sig_hash(test_policy_id, 1, draft_tx1)
+  let hash1 = compute_tx_sig_hash(test_policy_id, 1, tx1)
   let (sig1_0, _) =
     test_sign_digest(
       derive_multisig_signer_salt(test_policy_id, 1, 0),
@@ -503,11 +483,6 @@ test multisig_2of3_cross_signer_rotation_succeeds() {
       "cosigner2_n1",
       hash1,
     )
-  let tx1 =
-    Transaction {
-      ..draft_tx1,
-      inputs: [mk_state_input(d1), mk_vault_input(2, 6_950_000)],
-    }
   let tx1_ok =
     wallet_multisig_pq.withdraw(
       test_policy_id,
@@ -563,15 +538,15 @@ test multisig_3of5_spend_and_rotate_succeeds() {
       tx_nonce: 1,
     }
 
-  let draft =
+  let tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 8_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 8_000_000)],
       outputs: [mk_state_output(msig_address(), d1)],
       fee: 1_500_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let h = compute_tx_sig_hash(test_policy_id, 0, draft)
+  let h = compute_tx_sig_hash(test_policy_id, 0, tx)
   let (sig0, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 0, 0), "s0", h)
   let (sig2, _) =
@@ -579,11 +554,6 @@ test multisig_3of5_spend_and_rotate_succeeds() {
   let (sig4, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 4, 0), "s4", h)
 
-  let tx =
-    Transaction {
-      ..draft,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 8_000_000)],
-    }
   wallet_multisig_pq.withdraw(
     test_policy_id,
     MultisigSpendAndRotate {
@@ -641,24 +611,19 @@ fn setup_2of3_pair() -> (
       ],
       tx_nonce: 1,
     }
-  let draft =
+  let tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(msig_address(), d1)],
       fee: 1_000_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let h = compute_tx_sig_hash(test_policy_id, 0, draft)
+  let h = compute_tx_sig_hash(test_policy_id, 0, tx)
   let (sig0, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 0, 0), "a0", h)
   let (sig1, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 1, 0), "a1", h)
-  let tx =
-    Transaction {
-      ..draft,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   (
     d0,
     d1,
@@ -702,24 +667,19 @@ test multisig_fails_when_absent_cosigner_pk_root_altered() fail {
       ],
       tx_nonce: 1,
     }
-  let forged_draft =
+  let forged_tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(msig_address(), forged_d1)],
       fee: 1_000_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let h = compute_tx_sig_hash(test_policy_id, 0, forged_draft)
+  let h = compute_tx_sig_hash(test_policy_id, 0, forged_tx)
   let (sig0, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 0, 0), "a0", h)
   let (sig1, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 1, 0), "a1", h)
-  let forged_tx =
-    Transaction {
-      ..forged_draft,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   wallet_multisig_pq.withdraw(
     test_policy_id,
     MultisigSpendAndRotate {
@@ -754,22 +714,17 @@ test multisig_fails_on_insufficient_quorum() fail {
       ],
       tx_nonce: 1,
     }
-  let draft =
+  let tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(msig_address(), d1_only_one)],
       fee: 1_000_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let h = compute_tx_sig_hash(test_policy_id, 0, draft)
+  let h = compute_tx_sig_hash(test_policy_id, 0, tx)
   let (sig0, _) =
     test_sign_digest(derive_multisig_signer_salt(test_policy_id, 0, 0), "a0", h)
-  let tx =
-    Transaction {
-      ..draft,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   wallet_multisig_pq.withdraw(
     test_policy_id,
     MultisigSpendAndRotate {
@@ -799,10 +754,10 @@ test multisig_close_and_migrate_succeed() {
       tx_nonce: 0,
     }
 
-  let close_base =
+  let close_tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [
         Output {
           address: from_verification_key(recipient_vkh),
@@ -815,7 +770,7 @@ test multisig_close_and_migrate_succeed() {
       fee: 1_000_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let close_hash = compute_tx_sig_hash(test_policy_id, 0, close_base)
+  let close_hash = compute_tx_sig_hash(test_policy_id, 0, close_tx)
   let (c_sig0, _) =
     test_sign_digest(
       derive_multisig_signer_salt(test_policy_id, 0, 0),
@@ -828,11 +783,6 @@ test multisig_close_and_migrate_succeed() {
       "c2",
       close_hash,
     )
-  let close_tx =
-    Transaction {
-      ..close_base,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   let close_ok =
     wallet_multisig_pq.withdraw(
       test_policy_id,
@@ -856,15 +806,15 @@ test multisig_close_and_migrate_succeed() {
 
   let mig_addr =
     from_script(target_next_hash) |> with_delegation_script(target_next_hash)
-  let mig_base =
+  let mig_tx =
     Transaction {
       ..placeholder,
-      inputs: [mk_draft_state_input(), mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(mig_addr, d0)],
       fee: 1_000_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let mig_hash = compute_tx_sig_hash(test_policy_id, 0, mig_base)
+  let mig_hash = compute_tx_sig_hash(test_policy_id, 0, mig_tx)
   let (m_sig1, _) =
     test_sign_digest(
       derive_multisig_signer_salt(test_policy_id, 1, 0),
@@ -877,11 +827,6 @@ test multisig_close_and_migrate_succeed() {
       "c2",
       mig_hash,
     )
-  let mig_tx =
-    Transaction {
-      ..mig_base,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   let mig_ok =
     wallet_multisig_pq.withdraw(
       test_policy_id,

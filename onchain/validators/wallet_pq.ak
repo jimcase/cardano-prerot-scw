@@ -241,8 +241,14 @@ test golden_wots_salt_and_tx_sig_hash() {
 test pq_spend_and_rotate_succeeds() {
   let salt0 = derive_tx_salt(test_policy_id, 0)
   let salt1 = derive_tx_salt(test_policy_id, 1)
+  let (_, pk_root_0) =
+    test_sign_digest(salt0, "seed_0", blake2b_256("init"))
   let (_, pk_root_1) =
     test_sign_digest(salt1, "seed_1", blake2b_256("dummy"))
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
+  let d1 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
 
   let payment_out =
     Output {
@@ -252,43 +258,17 @@ test pq_spend_and_rotate_succeeds() {
       reference_script: None,
     }
 
-  let d1 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
-
-  // Build draft tx to compute deterministic signing digest (pk_root_0 computed below)
-  let draft_tx =
+  let final_tx =
     Transaction {
       ..placeholder,
-      inputs: [
-        Input {
-          output_reference: state_ref(),
-          output: Output {
-            address: wallet_address(),
-            value: assets.merge(
-              assets.from_lovelace(2_000_000),
-              assets.from_asset(test_policy_id, state_token_name, 1),
-            ),
-            datum: NoDatum,
-            reference_script: None,
-          },
-        },
-        mk_vault_input(1, 5_000_000),
-      ],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(wallet_address(), d1), payment_out],
       fee: 350_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
 
-  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, draft_tx)
-  let (sig_0, pk_root_0) = test_sign_digest(salt0, "seed_0", msg_hash)
-
-  let d0 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
-  let final_tx =
-    Transaction {
-      ..draft_tx,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
+  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, final_tx)
+  let (sig_0, _) = test_sign_digest(salt0, "seed_0", msg_hash)
 
   let spend_ok = wallet_pq.spend(test_policy_id, None, Void, vault_ref(1), final_tx)
   let withdraw_ok =
@@ -304,49 +284,31 @@ test pq_spend_and_rotate_succeeds() {
 test pq_spend_fails_when_signature_byte_tampered() fail {
   let salt0 = derive_tx_salt(test_policy_id, 0)
   let salt1 = derive_tx_salt(test_policy_id, 1)
+  let (_, pk_root_0) =
+    test_sign_digest(salt0, "seed_0", blake2b_256("init"))
   let (_, pk_root_1) =
     test_sign_digest(salt1, "seed_1", blake2b_256("dummy"))
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
   let d1 =
     PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
 
-  let base_tx =
+  let final_tx =
     Transaction {
       ..placeholder,
-      inputs: [
-        Input {
-          output_reference: state_ref(),
-          output: Output {
-            address: wallet_address(),
-            value: assets.merge(
-              assets.from_lovelace(2_000_000),
-              assets.from_asset(test_policy_id, state_token_name, 1),
-            ),
-            datum: NoDatum,
-            reference_script: None,
-          },
-        },
-        mk_vault_input(1, 5_000_000),
-      ],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(wallet_address(), d1)],
       fee: 350_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, base_tx)
-  let (sig_0, pk_root_0) = test_sign_digest(salt0, "seed_0", msg_hash)
+  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, final_tx)
+  let (sig_0, _) = test_sign_digest(salt0, "seed_0", msg_hash)
 
   // Flip first byte of signature
   let first_byte = builtin.index_bytearray(sig_0, 0)
   let tampered_byte = ( first_byte + 1 ) % 256
   let tampered_sig =
     builtin.cons_bytearray(tampered_byte, bytearray.drop(sig_0, 1))
-
-  let d0 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
-  let final_tx =
-    Transaction {
-      ..base_tx,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
 
   wallet_pq.withdraw(
     test_policy_id,
@@ -359,8 +321,12 @@ test pq_spend_fails_when_signature_byte_tampered() fail {
 test pq_spend_fails_when_output_modified_after_signing() fail {
   let salt0 = derive_tx_salt(test_policy_id, 0)
   let salt1 = derive_tx_salt(test_policy_id, 1)
+  let (_, pk_root_0) =
+    test_sign_digest(salt0, "seed_0", blake2b_256("init"))
   let (_, pk_root_1) =
     test_sign_digest(salt1, "seed_1", blake2b_256("dummy"))
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
   let d1 =
     PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
 
@@ -374,27 +340,13 @@ test pq_spend_fails_when_output_modified_after_signing() fail {
   let base_tx =
     Transaction {
       ..placeholder,
-      inputs: [
-        Input {
-          output_reference: state_ref(),
-          output: Output {
-            address: wallet_address(),
-            value: assets.merge(
-              assets.from_lovelace(2_000_000),
-              assets.from_asset(test_policy_id, state_token_name, 1),
-            ),
-            datum: NoDatum,
-            reference_script: None,
-          },
-        },
-        mk_vault_input(1, 5_000_000),
-      ],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(wallet_address(), d1), signed_out],
       fee: 350_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
   let msg_hash = compute_tx_sig_hash(test_policy_id, 0, base_tx)
-  let (sig_0, pk_root_0) = test_sign_digest(salt0, "seed_0", msg_hash)
+  let (sig_0, _) = test_sign_digest(salt0, "seed_0", msg_hash)
 
   // Attacker increases payment amount after signing
   let tampered_out =
@@ -404,12 +356,9 @@ test pq_spend_fails_when_output_modified_after_signing() fail {
       datum: NoDatum,
       reference_script: None,
     }
-  let d0 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
   let tampered_tx =
     Transaction {
       ..base_tx,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(wallet_address(), d1), tampered_out],
     }
 
@@ -423,23 +372,15 @@ test pq_spend_fails_when_output_modified_after_signing() fail {
 
 test pq_close_and_migrate_succeed() {
   let salt0 = derive_tx_salt(test_policy_id, 0)
-  let state_draft =
-    Input {
-      output_reference: state_ref(),
-      output: Output {
-        address: wallet_address(),
-        value: assets.merge(
-          assets.from_lovelace(2_000_000),
-          assets.from_asset(test_policy_id, state_token_name, 1),
-        ),
-        datum: NoDatum,
-        reference_script: None,
-      },
-    }
-  let close_base =
+  let (_, pk_root_0) =
+    test_sign_digest(salt0, "seed_0", blake2b_256("init"))
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
+
+  let close_tx =
     Transaction {
       ..placeholder,
-      inputs: [state_draft, mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [
         Output {
           address: from_verification_key(recipient_vkh),
@@ -452,15 +393,8 @@ test pq_close_and_migrate_succeed() {
       fee: 300_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let close_hash = compute_tx_sig_hash(test_policy_id, 0, close_base)
-  let (close_sig, pk_root_0) = test_sign_digest(salt0, "seed_0", close_hash)
-  let d0 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
-  let close_tx =
-    Transaction {
-      ..close_base,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
+  let close_hash = compute_tx_sig_hash(test_policy_id, 0, close_tx)
+  let (close_sig, _) = test_sign_digest(salt0, "seed_0", close_hash)
   let close_ok =
     wallet_pq.withdraw(
       test_policy_id,
@@ -471,21 +405,16 @@ test pq_close_and_migrate_succeed() {
 
   let mig_addr =
     from_script(target_pq_v3_hash) |> with_delegation_script(target_pq_v3_hash)
-  let mig_base =
+  let mig_tx =
     Transaction {
       ..placeholder,
-      inputs: [state_draft, mk_vault_input(1, 5_000_000)],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(mig_addr, d0)],
       fee: 300_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
-  let mig_hash = compute_tx_sig_hash(test_policy_id, 0, mig_base)
+  let mig_hash = compute_tx_sig_hash(test_policy_id, 0, mig_tx)
   let (mig_sig, _) = test_sign_digest(salt0, "seed_0", mig_hash)
-  let mig_tx =
-    Transaction {
-      ..mig_base,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
   let mig_ok =
     wallet_pq.withdraw(
       test_policy_id,
@@ -503,43 +432,26 @@ test pq_close_and_migrate_succeed() {
 fn setup_signed_spend_tx() -> (Transaction, ByteArray, ByteArray) {
   let salt0 = derive_tx_salt(test_policy_id, 0)
   let salt1 = derive_tx_salt(test_policy_id, 1)
+  let (_, pk_root_0) =
+    test_sign_digest(salt0, "seed_0", blake2b_256("init"))
   let (_, pk_root_1) =
     test_sign_digest(salt1, "seed_1", blake2b_256("dummy"))
+  let d0 =
+    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
   let d1 =
     PqWalletDatum { version: pq_version, next_pk_root: pk_root_1, nonce: 1 }
 
-  let draft_tx =
+  let signed_tx =
     Transaction {
       ..placeholder,
-      inputs: [
-        Input {
-          output_reference: state_ref(),
-          output: Output {
-            address: wallet_address(),
-            value: assets.merge(
-              assets.from_lovelace(2_000_000),
-              assets.from_asset(test_policy_id, state_token_name, 1),
-            ),
-            datum: NoDatum,
-            reference_script: None,
-          },
-        },
-        mk_vault_input(1, 5_000_000),
-      ],
+      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
       outputs: [mk_state_output(wallet_address(), d1)],
       fee: 350_000,
       withdrawals: [Pair(Script(own_script_hash), 0)],
     }
 
-  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, draft_tx)
-  let (sig_0, pk_root_0) = test_sign_digest(salt0, "seed_0", msg_hash)
-  let d0 =
-    PqWalletDatum { version: pq_version, next_pk_root: pk_root_0, nonce: 0 }
-  let signed_tx =
-    Transaction {
-      ..draft_tx,
-      inputs: [mk_state_input(d0), mk_vault_input(1, 5_000_000)],
-    }
+  let msg_hash = compute_tx_sig_hash(test_policy_id, 0, signed_tx)
+  let (sig_0, _) = test_sign_digest(salt0, "seed_0", msg_hash)
   (signed_tx, sig_0, pk_root_1)
 }
 

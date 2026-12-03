@@ -33,6 +33,7 @@ import {
   submitSignedTransaction,
 } from "./funding.js";
 import {
+  DEFAULT_WOTS_MAX_VERIFY_STEPS,
   PQ_VERSION,
   WOTS_SIG_LENGTH,
   WotsKeyManager,
@@ -42,6 +43,7 @@ import {
   encodePqMigrateRedeemer,
   encodePqSpendAndRotateRedeemer,
   encodePqWalletDatum,
+  grindFeeForWotsSteps,
   type DerivedWotsKey,
   type PqWalletDatumModel,
 } from "./wots.js";
@@ -57,8 +59,8 @@ import type {
 
 const DEFAULT_PQ_SPEND_BUDGET: Budget = { mem: 65_000, steps: 25_000_000 };
 const DEFAULT_PQ_WITHDRAW_BUDGET: Budget = {
-  mem: 3_300_000,
-  steps: 1_150_000_000,
+  mem: 2_450_000,
+  steps: 920_000_000,
 };
 const DEFAULT_PQ_MINT_BUDGET: Budget = { mem: 180_000, steps: 65_000_000 };
 const DEFAULT_PQ_CERT_BUDGET: Budget = { mem: 65_000, steps: 25_000_000 };
@@ -680,16 +682,25 @@ export class PqPreRotWallet {
   }
 
   /**
-   * Run deterministic 2-pass WOTS+ tx assembly (`draft -> hash -> sign -> final`)
+   * Run deterministic 2-pass WOTS+ tx assembly (`draft -> grind fee <= 405 steps -> sign -> final`)
    * with tight fixed ExUnits and optional pre-flight Scalus budget verification
    * + safe auto-fit adjustment.
    */
   private async executeTwoPassWotsBuild(
     nonce: number,
     initialBudgets: FixedBudgets,
-    explicitExUnits: TxActionOptions["exUnits"],
-    buildWithSig: (sigHex: string, budgets: FixedBudgets) => Promise<string>
+    resolvedInputs: UTxO[],
+    changeAddress: string,
+    options: TxActionOptions | undefined,
+    buildWithSig: (
+      sigHex: string,
+      budgets: FixedBudgets,
+      pinnedFee?: string
+    ) => Promise<string>
   ): Promise<string> {
+    const explicitExUnits = options?.exUnits;
+    const maxVerifySteps =
+      options?.maxVerifySteps ?? DEFAULT_WOTS_MAX_VERIFY_STEPS;
     let curBudgets: FixedBudgets = {
       spend: { ...initialBudgets.spend },
       reward: { ...initialBudgets.reward },
@@ -700,29 +711,38 @@ export class PqPreRotWallet {
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const draftUnsignedTx = await buildWithSig(dummySig, curBudgets);
-      const msgHash = computeTxSigHashFromCbor(
-        this.config.nftPolicyId,
+      const grind = grindFeeForWotsSteps({
+        nftPolicyIdHex: this.config.nftPolicyId,
         nonce,
-        draftUnsignedTx,
-        this.network
-      );
+        draftTxCborHex: draftUnsignedTx,
+        resolvedInputs,
+        network: this.network,
+        changeAddress,
+        minExtraFee: 0n,
+        maxVerifySteps,
+      });
 
       const realSig = this.wotsKeys.signDigest(
         nonce,
         this.config.nftPolicyId,
-        msgHash
+        grind.txSigHash
       );
-      const unsignedTx = await buildWithSig(realSig, curBudgets);
+      const unsignedTx = await buildWithSig(
+        realSig,
+        curBudgets,
+        grind.didGrind ? grind.fee.toString() : undefined
+      );
 
       const finalMsgHash = computeTxSigHashFromCbor(
         this.config.nftPolicyId,
         nonce,
         unsignedTx,
+        resolvedInputs,
         this.network
       );
-      if (finalMsgHash !== msgHash) {
+      if (finalMsgHash !== grind.txSigHash) {
         throw new Error(
-          `WOTS+ deterministic tx hash mismatch between draft (${msgHash}) and final (${finalMsgHash})`
+          `WOTS+ deterministic tx hash mismatch between draft (${grind.txSigHash}) and final (${finalMsgHash})`
         );
       }
 
@@ -851,10 +871,22 @@ export class PqPreRotWallet {
 
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+    const targetChangeAddress =
+      options?.changeAddress ??
+      (outputs.length === 0 && funding.fundingChangeAddress
+        ? funding.fundingChangeAddress
+        : this.config.walletAddress);
+    const resolvedInputs = [
+      synced.stateUtxo,
+      ...selectedVaults,
+      ...funding.feeUtxos,
+      funding.collateralUtxo,
+    ];
 
     const buildWithSig = async (
       sigHex: string,
-      budgets: FixedBudgets
+      budgets: FixedBudgets,
+      pinnedFee?: string
     ): Promise<string> => {
       // Fix exact ExUnits per tag during draft/final build so inputs, outputs & fee stay identical
       const txBuilder = new MeshTxBuilder({
@@ -862,6 +894,9 @@ export class PqPreRotWallet {
         submitter: this.submitter,
         evaluator: createFixedBudgetEvaluator(budgets),
       });
+      if (pinnedFee) {
+        txBuilder.setFee(pinnedFee);
+      }
 
       this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       for (const v of selectedVaults) {
@@ -910,12 +945,7 @@ export class PqPreRotWallet {
           funding.collateralUtxo.output.amount,
           funding.collateralUtxo.output.address
         )
-        .changeAddress(
-          options?.changeAddress ??
-            (outputs.length === 0 && funding.fundingChangeAddress
-              ? funding.fundingChangeAddress
-              : this.config.walletAddress)
-        );
+        .changeAddress(targetChangeAddress);
 
       return txBuilder.complete();
     };
@@ -923,7 +953,9 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx },
-      options?.exUnits,
+      resolvedInputs,
+      targetChangeAddress,
+      options,
       buildWithSig
     );
 
@@ -973,16 +1005,31 @@ export class PqPreRotWallet {
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
     const certEx = options?.exUnits?.cert ?? DEFAULT_PQ_CERT_BUDGET;
+    const targetChangeAddress =
+      options?.changeAddress ??
+      (richestVault
+        ? this.config.walletAddress
+        : (funding.fundingChangeAddress ?? this.config.walletAddress));
+    const resolvedInputs = [
+      synced.stateUtxo,
+      ...(richestVault ? [richestVault] : []),
+      ...funding.feeUtxos,
+      funding.collateralUtxo,
+    ];
 
     const buildWithSig = async (
       sigHex: string,
-      budgets: FixedBudgets
+      budgets: FixedBudgets,
+      pinnedFee?: string
     ): Promise<string> => {
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
         evaluator: createFixedBudgetEvaluator(budgets),
       });
+      if (pinnedFee) {
+        txBuilder.setFee(pinnedFee);
+      }
 
       this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       if (richestVault) {
@@ -1041,12 +1088,7 @@ export class PqPreRotWallet {
           funding.collateralUtxo.output.amount,
           funding.collateralUtxo.output.address
         )
-        .changeAddress(
-          options?.changeAddress ??
-            (richestVault
-              ? this.config.walletAddress
-              : (funding.fundingChangeAddress ?? this.config.walletAddress))
-        );
+        .changeAddress(targetChangeAddress);
 
       return txBuilder.complete();
     };
@@ -1054,7 +1096,9 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx, cert: certEx },
-      options?.exUnits,
+      resolvedInputs,
+      targetChangeAddress,
+      options,
       buildWithSig
     );
 
@@ -1118,16 +1162,31 @@ export class PqPreRotWallet {
 
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+    const targetChange =
+      options?.changeAddress ??
+      (destinationAddress && !richestVault
+        ? destinationAddress
+        : this.config.walletAddress);
+    const resolvedInputs = [
+      synced.stateUtxo,
+      ...(richestVault ? [richestVault] : []),
+      ...funding.feeUtxos,
+      funding.collateralUtxo,
+    ];
 
     const buildWithSig = async (
       sigHex: string,
-      budgets: FixedBudgets
+      budgets: FixedBudgets,
+      pinnedFee?: string
     ): Promise<string> => {
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
         evaluator: createFixedBudgetEvaluator(budgets),
       });
+      if (pinnedFee) {
+        txBuilder.setFee(pinnedFee);
+      }
 
       this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       if (richestVault) {
@@ -1171,12 +1230,6 @@ export class PqPreRotWallet {
         txBuilder.invalidHereafter(options.invalidHereafter);
       }
 
-      const targetChange =
-        options?.changeAddress ??
-        (destinationAddress && !richestVault
-          ? destinationAddress
-          : this.config.walletAddress);
-
       txBuilder
         .txInCollateral(
           funding.collateralUtxo.input.txHash,
@@ -1192,7 +1245,9 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx },
-      options?.exUnits,
+      resolvedInputs,
+      targetChange,
+      options,
       buildWithSig
     );
 
@@ -1234,16 +1289,21 @@ export class PqPreRotWallet {
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
     const mintEx = options?.exUnits?.mint ?? DEFAULT_PQ_MINT_BUDGET;
+    const resolvedInputs = [synced.stateUtxo, ...synced.vaultUtxos];
 
     const buildWithSig = async (
       sigHex: string,
-      budgets: FixedBudgets
+      budgets: FixedBudgets,
+      pinnedFee?: string
     ): Promise<string> => {
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
         evaluator: createFixedBudgetEvaluator(budgets),
       });
+      if (pinnedFee) {
+        txBuilder.setFee(pinnedFee);
+      }
       this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       for (const v of synced.vaultUtxos) {
         this.attachScriptSpendInput(txBuilder, v, budgets.spend);
@@ -1284,7 +1344,9 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx, mint: mintEx },
-      options?.exUnits,
+      resolvedInputs,
+      destinationAddress,
+      options,
       buildWithSig
     );
 
@@ -1318,16 +1380,21 @@ export class PqPreRotWallet {
     const funding = await this.resolveFundingContext(options);
     const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
     const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+    const resolvedInputs = [synced.stateUtxo, ...synced.vaultUtxos];
 
     const buildWithSig = async (
       sigHex: string,
-      budgets: FixedBudgets
+      budgets: FixedBudgets,
+      pinnedFee?: string
     ): Promise<string> => {
       const txBuilder = new MeshTxBuilder({
         fetcher: this.fetcher,
         submitter: this.submitter,
         evaluator: createFixedBudgetEvaluator(budgets),
       });
+      if (pinnedFee) {
+        txBuilder.setFee(pinnedFee);
+      }
 
       this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
       for (const v of synced.vaultUtxos) {
@@ -1370,7 +1437,9 @@ export class PqPreRotWallet {
     const unsignedTx = await this.executeTwoPassWotsBuild(
       synced.datum.nonce,
       { spend: spendEx, reward: withdrawEx },
-      options?.exUnits,
+      resolvedInputs,
+      targetAddress,
+      options,
       buildWithSig
     );
 
