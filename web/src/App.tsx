@@ -24,24 +24,28 @@ import {
   DEMO_PREPROD_VAULT_RECORD,
   cardanoscanTxUrl,
   checkCip30Collateral,
-  createPreprodProvider,
+  createChainProvider,
+  fetchBackendHealth,
   fetchVaultStakingInfo,
   formatWalletError,
+  hasSavedProviderConfig,
   inspectVaultOnChain,
+  isProviderConfigured,
+  loadProviderConfig,
+  saveProviderConfig,
   shortenHash,
   type CollateralStatus,
   type LiveStakingInfo,
   type LiveVaultSnapshot,
+  type ProviderConfig,
 } from "./lib/cardano";
 import {
   clearPendingLock,
   getActiveVaultId,
-  loadBlockfrostApiKey,
   loadPendingLock,
   loadVaultRecords,
   parseImportedVaultJson,
   removeVaultRecord,
-  saveBlockfrostApiKey,
   savePendingLock,
   setActiveVaultId,
   upsertVaultRecord,
@@ -52,8 +56,8 @@ import {
 type MainTab = "overview" | "send" | "staking" | "manage";
 
 export function App() {
-  const [blockfrostKey, setBlockfrostKey] = useState<string>(() =>
-    loadBlockfrostApiKey()
+  const [providerConfig, setProviderConfig] = useState<ProviderConfig>(() =>
+    loadProviderConfig()
   );
   const [vaults, setVaults] = useState<StoredVaultRecord[]>(() =>
     loadVaultRecords()
@@ -100,10 +104,28 @@ export function App() {
     setPendingLock(loadPendingLock(activeVault.config.nftPolicyId));
   }, [activeVault.config.nftPolicyId]);
 
-  const handleSaveBlockfrostKey = (key: string) => {
-    saveBlockfrostApiKey(key);
-    setBlockfrostKey(key.trim());
+  const handleSaveProviderConfig = (next: ProviderConfig) => {
+    saveProviderConfig(next);
+    setProviderConfig(next);
   };
+
+  useEffect(() => {
+    if (hasSavedProviderConfig() || providerConfig.blockfrostApiKey.trim()) {
+      return;
+    }
+    let cancelled = false;
+    void fetchBackendHealth().then((health) => {
+      if (cancelled || !health?.ok) return;
+      if (health.blockfrostProxyConfigured) {
+        setProviderConfig((prev) => ({ ...prev, kind: "backend-proxy" }));
+      } else if (health.koiosProxyConfigured) {
+        setProviderConfig((prev) => ({ ...prev, kind: "koios-proxy" }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleConnectWallet = async (walletId: string) => {
     const enabled = await BrowserWallet.enable(walletId);
@@ -126,7 +148,7 @@ export function App() {
   };
 
   const refreshVaultState = useCallback(async () => {
-    if (!blockfrostKey) {
+    if (!isProviderConfigured(providerConfig)) {
       setSnapshot(null);
       setStakingInfo(null);
       setSnapshotErr(null);
@@ -135,10 +157,10 @@ export function App() {
     setLoadingSnapshot(true);
     setSnapshotErr(null);
     try {
-      const provider = createPreprodProvider(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
       const [data, staking] = await Promise.all([
         inspectVaultOnChain(provider, activeVault.config),
-        fetchVaultStakingInfo(blockfrostKey, activeVault.config.rewardAddress),
+        fetchVaultStakingInfo(providerConfig, activeVault.config.rewardAddress),
       ]);
       setSnapshot(data);
       setStakingInfo(staking);
@@ -155,19 +177,19 @@ export function App() {
     } finally {
       setLoadingSnapshot(false);
     }
-  }, [blockfrostKey, activeVault]);
+  }, [providerConfig, activeVault]);
 
   useEffect(() => {
     void refreshVaultState();
   }, [refreshVaultState]);
 
   useEffect(() => {
-    if (!pendingLock || !blockfrostKey) return;
+    if (!pendingLock || !isProviderConfigured(providerConfig)) return;
     const timer = window.setInterval(() => {
       void refreshVaultState();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [pendingLock, blockfrostKey, refreshVaultState]);
+  }, [pendingLock, providerConfig, refreshVaultState]);
 
   const handleSelectVault = (id: string) => {
     setActiveId(id);
@@ -255,8 +277,8 @@ export function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <Header
-        blockfrostKey={blockfrostKey}
-        onSaveBlockfrostKey={handleSaveBlockfrostKey}
+        providerConfig={providerConfig}
+        onSaveProviderConfig={handleSaveProviderConfig}
         cip30Wallet={cip30Wallet}
         cip30WalletName={cip30WalletName}
         cip30Address={cip30Address}
@@ -474,7 +496,7 @@ export function App() {
             snapshot={snapshot}
             loading={loadingSnapshot}
             loadError={snapshotErr}
-            blockfrostKey={blockfrostKey}
+            providerConfig={providerConfig}
             cip30Wallet={cip30Wallet}
             onRefresh={refreshVaultState}
             onTxSubmitted={(txHash, message) => {
@@ -489,7 +511,7 @@ export function App() {
             snapshot={snapshot}
             pendingLock={pendingLock}
             collateralStatus={collateralStatus}
-            blockfrostKey={blockfrostKey}
+            providerConfig={providerConfig}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onTxSubmitted={(txHash, message, lockInfo) => {
@@ -506,7 +528,7 @@ export function App() {
             currentNonce={snapshot?.datum.nonce ?? null}
             pendingLock={pendingLock}
             collateralStatus={collateralStatus}
-            blockfrostKey={blockfrostKey}
+            providerConfig={providerConfig}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onRefreshStaking={refreshVaultState}
@@ -520,7 +542,7 @@ export function App() {
             snapshot={snapshot}
             pendingLock={pendingLock}
             collateralStatus={collateralStatus}
-            blockfrostKey={blockfrostKey}
+            providerConfig={providerConfig}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onVaultCreatedOrRecovered={handleVaultCreatedOrRecovered}

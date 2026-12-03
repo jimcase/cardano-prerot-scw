@@ -16,14 +16,17 @@ import {
   WotsKeyManager,
 } from "@cardano-prerot/scw-offchain/browser";
 import {
-  createPreprodProvider,
+  createChainProvider,
+  createTxSubmitter,
   fetchPreprodPools,
-  fetchPreprodTipSlot,
+  fetchTipSlot,
   formatAda,
   formatWalletError,
+  isProviderConfigured,
   shortenHash,
   type CollateralStatus,
   type LiveStakingInfo,
+  type ProviderConfig,
 } from "../lib/cardano";
 import {
   decryptSeed,
@@ -39,7 +42,7 @@ interface StakingPanelProps {
   currentNonce: number | null;
   pendingLock: PendingNonceLock | null;
   collateralStatus: CollateralStatus | null;
-  blockfrostKey: string;
+  providerConfig: ProviderConfig;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
   onRefreshStaking: () => Promise<void>;
@@ -56,7 +59,7 @@ export function StakingPanel({
   currentNonce,
   pendingLock,
   collateralStatus,
-  blockfrostKey,
+  providerConfig,
   cip30Wallet,
   cip30Address,
   onRefreshStaking,
@@ -115,14 +118,14 @@ export function StakingPanel({
   };
 
   const handleFetchPools = async () => {
-    if (!blockfrostKey) {
-      setActionErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setActionErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     setActionErr(null);
     setLoadingPools(true);
     try {
-      const pools = await fetchPreprodPools(blockfrostKey);
+      const pools = await fetchPreprodPools(providerConfig);
       setPreprodPools(pools);
       if (pools[0] && !poolId) setPoolId(pools[0]);
     } catch (err) {
@@ -152,8 +155,8 @@ export function StakingPanel({
       setActionErr(collateralStatus.message);
       return;
     }
-    if (!blockfrostKey) {
-      setActionErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setActionErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     const cleanPool = poolId.trim();
@@ -179,13 +182,14 @@ export function StakingPanel({
     setActionErr(null);
     setBusyAction("delegate");
     try {
-      const provider = createPreprodProvider(blockfrostKey);
-      const tipSlot = await fetchPreprodTipSlot(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
+      const submitter = createTxSubmitter(providerConfig, cip30Wallet);
+      const tipSlot = await fetchTipSlot(providerConfig);
       const offset = Math.max(60, Number.parseInt(ttlSlots, 10) || 600);
       const wotsKeys = new WotsKeyManager(unlockedMnemonic);
       const pqWallet = new PqPreRotWallet(wotsKeys, vault.config, {
         fetcher: provider,
-        submitter: cip30Wallet,
+        submitter,
         useLocalEvaluator: true,
         network: "preprod",
         fundingWallet: cip30Wallet,
@@ -228,8 +232,8 @@ export function StakingPanel({
       setActionErr(collateralStatus.message);
       return;
     }
-    if (!blockfrostKey) {
-      setActionErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setActionErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     if ((stakingInfo?.withdrawableRewards ?? 0n) <= 0n) {
@@ -249,13 +253,14 @@ export function StakingPanel({
     setActionErr(null);
     setBusyAction("claim");
     try {
-      const provider = createPreprodProvider(blockfrostKey);
-      const tipSlot = await fetchPreprodTipSlot(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
+      const submitter = createTxSubmitter(providerConfig, cip30Wallet);
+      const tipSlot = await fetchTipSlot(providerConfig);
       const offset = Math.max(60, Number.parseInt(ttlSlots, 10) || 600);
       const wotsKeys = new WotsKeyManager(unlockedMnemonic);
       const pqWallet = new PqPreRotWallet(wotsKeys, vault.config, {
         fetcher: provider,
-        submitter: cip30Wallet,
+        submitter,
         useLocalEvaluator: true,
         network: "preprod",
         fundingWallet: cip30Wallet,
@@ -345,7 +350,7 @@ export function StakingPanel({
             <button
               type="button"
               onClick={() => void onRefreshStaking()}
-              disabled={!blockfrostKey}
+              disabled={!isProviderConfigured(providerConfig)}
               className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               <RefreshCw className="h-3 w-3" />
@@ -450,7 +455,7 @@ export function StakingPanel({
             <button
               type="button"
               onClick={() => void handleFetchPools()}
-              disabled={loadingPools || !blockfrostKey}
+              disabled={loadingPools || !isProviderConfigured(providerConfig)}
               className="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 disabled:opacity-50"
             >
               {loadingPools ? "Loading pools..." : "Load Preprod Pools"}

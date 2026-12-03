@@ -14,12 +14,15 @@ import {
   type PaymentOutput,
 } from "@cardano-prerot/scw-offchain/browser";
 import {
-  createPreprodProvider,
-  fetchPreprodTipSlot,
+  createChainProvider,
+  createTxSubmitter,
+  fetchTipSlot,
   formatAda,
   formatWalletError,
+  isProviderConfigured,
   type CollateralStatus,
   type LiveVaultSnapshot,
+  type ProviderConfig,
 } from "../lib/cardano";
 import {
   decryptSeed,
@@ -34,7 +37,7 @@ interface SendRotatePanelProps {
   snapshot: LiveVaultSnapshot | null;
   pendingLock: PendingNonceLock | null;
   collateralStatus: CollateralStatus | null;
-  blockfrostKey: string;
+  providerConfig: ProviderConfig;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
   onTxSubmitted: (
@@ -49,7 +52,7 @@ export function SendRotatePanel({
   snapshot,
   pendingLock,
   collateralStatus,
-  blockfrostKey,
+  providerConfig,
   cip30Wallet,
   cip30Address,
   onTxSubmitted,
@@ -115,8 +118,8 @@ export function SendRotatePanel({
       setSendErr(collateralStatus.message);
       return;
     }
-    if (!blockfrostKey) {
-      setSendErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setSendErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     const target = recipient.trim() || cip30Address;
@@ -136,8 +139,9 @@ export function SendRotatePanel({
     setStatusLog("Fetching Preprod tip slot & syncing Vault UTxOs...");
 
     try {
-      const provider = createPreprodProvider(blockfrostKey);
-      const tipSlot = await fetchPreprodTipSlot(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
+      const submitter = createTxSubmitter(providerConfig, cip30Wallet);
+      const tipSlot = await fetchTipSlot(providerConfig);
       const offset = Math.max(60, Number.parseInt(ttlSlots, 10) || 600);
       const invalidHereafter = tipSlot + offset;
 
@@ -163,7 +167,7 @@ export function SendRotatePanel({
 
       const pqWallet = new PqPreRotWallet(wotsKeys, vault.config, {
         fetcher: provider,
-        submitter: cip30Wallet,
+        submitter,
         useLocalEvaluator: true,
         network: "preprod",
         fundingWallet: cip30Wallet,

@@ -1,5 +1,4 @@
 import {
-  BlockfrostProvider,
   BrowserWallet,
   MeshTxBuilder,
   serializeRewardAddress,
@@ -16,6 +15,29 @@ import {
   type PqWalletScriptConfig,
 } from "@cardano-prerot/scw-offchain/browser";
 import type { StoredVaultRecord } from "./keystore";
+
+export {
+  createChainProvider,
+  createTxSubmitter,
+  defaultProviderConfig,
+  fetchBackendHealth,
+  fetchPreprodPools,
+  fetchTipSlot,
+  fetchVaultStakingInfo,
+  getProviderSummary,
+  getSubmissionModeSummary,
+  hasSavedProviderConfig,
+  isCspDefaultAllowed,
+  isProviderConfigured,
+  loadProviderConfig,
+  saveProviderConfig,
+  validateEndpointUrl,
+  type BackendHealth,
+  type ChainProviderKind,
+  type LiveStakingInfo,
+  type ProviderConfig,
+  type TxSubmissionMode,
+} from "./providers";
 
 export const DEMO_PREPROD_NFT_POLICY =
   "910fdb30ddc0373233281df50279369efe15a56bff1003d6cdc1245c";
@@ -60,15 +82,6 @@ export interface LiveVaultSnapshot {
   nativeAssets: NativeAssetBalance[];
 }
 
-export interface LiveStakingInfo {
-  registered: boolean;
-  active: boolean;
-  poolId: string | null;
-  drepId: string | null;
-  controlledAmount: bigint;
-  withdrawableRewards: bigint;
-}
-
 export function cardanoscanTxUrl(txHash: string): string {
   return `https://preprod.cardanoscan.io/transaction/${txHash}`;
 }
@@ -98,28 +111,6 @@ export function hexToAsciiSafe(hex: string): string {
     out += String.fromCharCode(code);
   }
   return out || "(empty)";
-}
-
-export function createPreprodProvider(apiKey: string): BlockfrostProvider {
-  const trimmed = apiKey.trim();
-  if (!trimmed) {
-    throw new Error("Configure a Blockfrost Preprod API key first");
-  }
-  return new BlockfrostProvider(trimmed);
-}
-
-export async function fetchPreprodTipSlot(apiKey: string): Promise<number> {
-  const res = await fetch(
-    "https://cardano-preprod.blockfrost.io/api/v0/blocks/latest",
-    {
-      headers: { project_id: apiKey.trim() },
-    }
-  );
-  if (!res.ok) {
-    throw new Error(`Blockfrost /blocks/latest failed: HTTP ${res.status}`);
-  }
-  const json = (await res.json()) as { slot: number };
-  return Number(json.slot);
 }
 
 export async function inspectVaultOnChain(
@@ -231,56 +222,6 @@ export async function depositToVaultWithCip30(params: {
   return params.wallet.submitTx(signedTx);
 }
 
-export async function fetchVaultStakingInfo(
-  apiKey: string,
-  rewardAddress: string
-): Promise<LiveStakingInfo> {
-  const res = await fetch(
-    `https://cardano-preprod.blockfrost.io/api/v0/accounts/${rewardAddress}`,
-    { headers: { project_id: apiKey.trim() } }
-  );
-  if (res.status === 404) {
-    return {
-      registered: false,
-      active: false,
-      poolId: null,
-      drepId: null,
-      controlledAmount: 0n,
-      withdrawableRewards: 0n,
-    };
-  }
-  if (!res.ok) {
-    throw new Error(`Blockfrost /accounts failed: HTTP ${res.status}`);
-  }
-  const json = (await res.json()) as {
-    active?: boolean;
-    registered?: boolean;
-    pool_id?: string | null;
-    drep_id?: string | null;
-    controlled_amount?: string;
-    withdrawable_amount?: string;
-  };
-  return {
-    registered: json.registered ?? true,
-    active: Boolean(json.active),
-    poolId: json.pool_id ?? null,
-    drepId: json.drep_id ?? null,
-    controlledAmount: BigInt(json.controlled_amount ?? "0"),
-    withdrawableRewards: BigInt(json.withdrawable_amount ?? "0"),
-  };
-}
-
-export async function fetchPreprodPools(apiKey: string): Promise<string[]> {
-  const res = await fetch(
-    "https://cardano-preprod.blockfrost.io/api/v0/pools?count=6",
-    { headers: { project_id: apiKey.trim() } }
-  );
-  if (!res.ok) {
-    throw new Error(`Blockfrost /pools failed: HTTP ${res.status}`);
-  }
-  return (await res.json()) as string[];
-}
-
 export interface CollateralStatus {
   ok: boolean;
   source: "cip30" | "utxo" | "none";
@@ -358,7 +299,10 @@ export function formatWalletError(err: unknown): string {
     return "Signature request cancelled in browser wallet.";
   }
   if (lower.includes("403") || lower.includes("invalid project token")) {
-    return "Blockfrost API key rejected (HTTP 403). Check your Preprod project ID in Settings.";
+    return "Provider rejected API credentials (HTTP 403). Check your key or endpoint in Network Settings.";
+  }
+  if (lower.includes("failed to fetch") || lower.includes("networkerror")) {
+    return "Network request failed (endpoint unreachable, CORS rejected, or blocked by strict Content Security Policy connect-src). Allowlist custom origins via CSP_EXTRA_CONNECT_SRC or route through Backend Proxy.";
   }
   return raw;
 }

@@ -6,12 +6,15 @@ offchain/node_modules/
 offchain/dist/
 web/node_modules/
 web/dist/
+server/node_modules/
+server/dist/
 
 # Environment & local state
 .env
 offchain/.env
 web/.env
 web/.env.local
+server/.env
 wallet-config.json
 offchain/wallet-config.json
 wallet-pq-config.json

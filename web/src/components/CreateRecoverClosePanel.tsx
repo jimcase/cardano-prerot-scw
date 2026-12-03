@@ -15,11 +15,14 @@ import {
   derivePqWalletScripts,
 } from "@cardano-prerot/scw-offchain/browser";
 import {
-  createPreprodProvider,
-  fetchPreprodTipSlot,
+  createChainProvider,
+  createTxSubmitter,
+  fetchTipSlot,
   formatWalletError,
+  isProviderConfigured,
   type CollateralStatus,
   type LiveVaultSnapshot,
+  type ProviderConfig,
 } from "../lib/cardano";
 import {
   decryptSeed,
@@ -36,7 +39,7 @@ interface CreateRecoverClosePanelProps {
   snapshot: LiveVaultSnapshot | null;
   pendingLock: PendingNonceLock | null;
   collateralStatus: CollateralStatus | null;
-  blockfrostKey: string;
+  providerConfig: ProviderConfig;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
   onVaultCreatedOrRecovered: (
@@ -55,7 +58,7 @@ export function CreateRecoverClosePanel({
   snapshot,
   pendingLock,
   collateralStatus,
-  blockfrostKey,
+  providerConfig,
   cip30Wallet,
   cip30Address,
   onVaultCreatedOrRecovered,
@@ -108,8 +111,8 @@ export function CreateRecoverClosePanel({
       );
       return;
     }
-    if (!blockfrostKey) {
-      setCreateErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setCreateErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     const normSeed = normalizeMnemonic(createMnemonic);
@@ -135,7 +138,8 @@ export function CreateRecoverClosePanel({
     setCreateErr(null);
     setCreating(true);
     try {
-      const provider = createPreprodProvider(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
+      const submitter = createTxSubmitter(providerConfig, cip30Wallet);
       const wotsKeys = new WotsKeyManager(normSeed);
       const encryptedSeed = await encryptSeed(normSeed, createPassphrase);
 
@@ -143,7 +147,7 @@ export function CreateRecoverClosePanel({
         wotsKeys,
         fundingWallet: cip30Wallet,
         fetcher: provider,
-        submitter: cip30Wallet,
+        submitter,
         useLocalEvaluator: true,
         network: "preprod",
         networkId: 0,
@@ -175,8 +179,8 @@ export function CreateRecoverClosePanel({
 
   const handleRecoverVault = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!blockfrostKey) {
-      setRecoverErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setRecoverErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     const policy = recoverPolicyId.trim().toLowerCase();
@@ -193,7 +197,7 @@ export function CreateRecoverClosePanel({
     setRecoverErr(null);
     setRecovering(true);
     try {
-      const provider = createPreprodProvider(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
       const cfg = derivePqWalletScripts(policy, 0);
       const wotsKeys = new WotsKeyManager(normSeed);
       const pqWallet = new PqPreRotWallet(wotsKeys, cfg, {
@@ -244,8 +248,8 @@ export function CreateRecoverClosePanel({
       setCloseErr(collateralStatus.message);
       return;
     }
-    if (!blockfrostKey) {
-      setCloseErr("Configure a Blockfrost Preprod key first.");
+    if (!isProviderConfigured(providerConfig)) {
+      setCloseErr("Configure a Preprod provider in Network Settings first.");
       return;
     }
     const dest = closeDest.trim() || cip30Address;
@@ -275,12 +279,13 @@ export function CreateRecoverClosePanel({
         throw new Error("Invalid 24-word WOTS+ mnemonic.");
       }
 
-      const provider = createPreprodProvider(blockfrostKey);
-      const tipSlot = await fetchPreprodTipSlot(blockfrostKey);
+      const provider = createChainProvider(providerConfig);
+      const submitter = createTxSubmitter(providerConfig, cip30Wallet);
+      const tipSlot = await fetchTipSlot(providerConfig);
       const wotsKeys = new WotsKeyManager(mnemonic);
       const pqWallet = new PqPreRotWallet(wotsKeys, activeVault.config, {
         fetcher: provider,
-        submitter: cip30Wallet,
+        submitter,
         useLocalEvaluator: true,
         network: "preprod",
         fundingWallet: cip30Wallet,

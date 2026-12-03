@@ -1,8 +1,8 @@
 # cardano-prerot-scw
 
-**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), an on-chain **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`) with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
+**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), an on-chain **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`) with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), a hardened backend proxy (`server/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
 
-**Stack:** Aiken `v1.1.23` (Plutus V3) · TypeScript / Mesh SDK `v1.9.2` · Scalus Local Plutus V3 VM · React `19` / Vite `6`  
+**Stack:** Aiken `v1.1.23` (Plutus V3) · TypeScript / Mesh SDK `v1.9.2` · Scalus Local Plutus V3 VM · React `19` / Vite `6` · Node Proxy (`server/`)  
 **License:** [`Apache-2.0`](./LICENSE) · **Status:** Preprod Verified · Unaudited Research / Reference Implementation
 
 ---
@@ -13,13 +13,14 @@
 - [Architecture Overview](#architecture-overview)
   - [Phase 4 WOTS+ Post-Quantum Design](#phase-4-wots-post-quantum-design-onchainlibprerotwotsak--validatorswallet_pqak)
   - [Conway Staking & Auto-Compounding Rewards](#conway-staking--auto-compounding-rewards)
-  - [Web dApp Security & Custody Model (`web/`)](#web-dapp-security--custody-model-web)
+  - [Web dApp Security, CSP/SRI & Multi-Provider Model (`web/` & `server/`)](#web-dapp-security-cspsri--multi-provider-model-web--server)
 - [Project Structure](#project-structure)
 - [Developer Setup (Quickstart)](#developer-setup-quickstart)
   - [Prerequisites](#prerequisites)
   - [1. On-Chain Validators (`onchain/`)](#1-on-chain-validators-onchain)
   - [2. Off-Chain SDK (`offchain/`)](#2-off-chain-sdk-offchain)
   - [3. Safe-Style Web dApp (`web/`)](#3-safe-style-web-dapp-web)
+  - [4. Hardened Backend Proxy (`server/`)](#4-hardened-backend-proxy-server)
   - [Environment Variables Reference](#environment-variables-reference)
 - [SDK Usage Examples](#sdk-usage-examples)
   - [Private SPO Mempool & Zero-Leak Evaluation](#private-spo-mempool--zero-leak-evaluation-offchainsrcprivate-submitterts)
@@ -81,12 +82,16 @@
 - **`publish` delegation handler**: Verifies that `Script(own_hash)` is executing inside `tx.withdrawals` rather than running a second WOTS+ verification. Delegating to an SPO and setting a Conway DRep vote delegation (`AlwaysAbstain` by default) executes with **1 WOTS+ signature** for `0.600729 tADA`.
 - **`withdraw` handler (`amount >= 0`)**: Claiming staking rewards via `claimRewards` withdraws the accumulated balance directly into the Vault in the same WOTS+-authenticated state transition.
 
-### Web dApp Security & Custody Model (`web/`)
+### Web dApp Security, CSP/SRI & Multi-Provider Model (`web/` & `server/`)
 
 - **Client-Side WebCrypto Keystore** ([`web/src/lib/keystore.ts`](./web/src/lib/keystore.ts)): Encrypts the 24-word WOTS+ seed in `localStorage` using `AES-256-GCM` with `PBKDF2` (`310,000` iterations). The unlocked seed phrase lives exclusively in React memory and is never persisted in plaintext.
 - **Encrypted Backup Export / Import**: Supports `Export JSON` and `Import JSON`; `parseImportedVaultJson` explicitly rejects backups containing plaintext seed fields (`mnemonic`, `seed`, `plaintextSeed`) and validates the `EncryptedSeedPayload` + Vault config.
 - **Pending Nonce Collision Lock (`PendingNonceLock`)**: Because WOTS+ is a one-time signature scheme, signing two transactions at the same `nonce` compromises key security. Submitting any PQ transaction persists a `PendingNonceLock` and blocks further signing while polling Preprod every 5 seconds until the on-chain `nonce` increments (with an explicit `Force Unlock (if expired)` escape hatch if a tx expires).
-- **CIP-30 Collateral & Network Guardrails** ([`web/src/lib/cardano.ts`](./web/src/lib/cardano.ts)): `checkCip30Collateral` verifies `>= 5 tADA` Plutus collateral and matching Preprod network before signing, while `formatWalletError` translates `BadInputsUTxO` / `All inputs are spent`, CIP-30 declines, and Blockfrost errors cleanly.
+- **Strict CSP, SRI & Reproducible Builds** ([`web/vite.config.ts`](./web/vite.config.ts), [`web/public/_headers`](./web/public/_headers)): Production builds embed Subresource Integrity (`integrity="sha384-..."`) on every script/stylesheet, enforce a strict Content Security Policy (`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https://cardano-preprod.blockfrost.io https://preprod.koios.rest https://preprod.gomaestro-api.org`), set `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`, `COOP`/`CORP`, omit source maps, and verify byte-for-byte determinism via `pnpm run build:reproducible` (`dist/build-manifest.json`).
+- **Configurable Multi-Provider UI & Optional Zero-Key Proxy** ([`web/src/lib/providers.ts`](./web/src/lib/providers.ts), [`server/src/server.ts`](./server/src/server.ts)):
+  - **Direct in Browser (no backend required)**: Users can configure their own `Blockfrost Preprod`, `Maestro Preprod`, CORS-enabled `Custom Blockfrost`, or `Custom Koios` endpoint directly in the Settings modal without routing through a backend.
+  - **Backend Proxy (`server/`)**: Serves `web/dist/` with full HTTP security headers, exposes allowlisted zero-key `/api/koios/*` reverse-proxy routes (handling upstream `preprod.koios.rest` CORS limits cleanly), injects server-side `BLOCKFROST_API_KEY` on `/api/blockfrost/*`, exposes `/api/relay/submit` backed by `PrivateRelaySubmitter` (supporting SPO mTLS / `cardano-submit-api` / Ogmios), and enforces per-IP sliding-window rate limits (`429`).
+- **CIP-30 Collateral & Network Guardrails** ([`web/src/lib/cardano.ts`](./web/src/lib/cardano.ts)): `checkCip30Collateral` verifies `>= 5 tADA` Plutus collateral and matching Preprod network before signing, while `formatWalletError` translates `BadInputsUTxO` / `All inputs are spent`, CIP-30 declines, CSP `connect-src` blocks, and provider HTTP errors cleanly.
 
 ---
 
@@ -143,16 +148,28 @@ cardano-prerot-scw/
 │       ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
 │       ├── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
 │       └── e2e-preprod-pq-staking.ts  # Phase 4: 1-tx initVault + SPO & Conway DRep delegation
+├── server/                         # Hardened API proxy & static asset server (optional)
+│   ├── package.json                # Node HTTP/HTTPS proxy + Vitest suite
+│   ├── .env.example                # Proxy, rate-limit, CORS/CSP & Private SPO Relay config
+│   ├── src/
+│   │   ├── security-headers.ts     # Strict CSP, X-Frame-Options, Referrer-Policy, Permissions-Policy
+│   │   ├── server.ts               # Allowlisted /api/blockfrost, /api/koios, /api/relay/submit & static dist
+│   │   └── index.ts                # Server entrypoint (`PORT=8787`)
+│   └── test/
+│       └── server.test.ts          # 5 Vitest tests (headers, proxies, allowlist 403, relay, 429 rate-limit)
 └── web/                            # Safe-style Cardano PQ Vault dApp (Vite + React + CIP-30)
-    ├── .env.example                # Optional default VITE_BLOCKFROST_API_KEY
-    ├── vite.config.ts              # Vite + Tailwind v4 + WebCrypto/WASM/lodash-es config
+    ├── .env.example                # Optional dev proxy & CSP extra origins (never embed operator keys)
+    ├── public/_headers             # Static-host security headers & immutable asset caching
+    ├── scripts/verify-reproducible-build.mjs # Dual-build SHA-256 + SRI + manifest verifier
+    ├── vite.config.ts              # Vite + Tailwind v4 + WASM + SRI/CSP manifest plugin
     └── src/
-        ├── App.tsx                 # Main state machine, pendingNonceLock polling & JSON import/export
+        ├── App.tsx                 # Main state machine, backend auto-detect, pendingNonceLock & JSON import/export
         ├── lib/
         │   ├── keystore.ts         # Client-side 24-word WOTS+ seed, AES-256-GCM & PendingNonceLock
-        │   └── cardano.ts          # CIP-30 collateral precheck, Blockfrost Preprod & error formatting
+        │   ├── providers.ts        # Configurable Blockfrost/Koios/Proxy/Maestro + Private Relay submitter
+        │   └── cardano.ts          # CIP-30 collateral precheck, Vault inspection & error formatting
         └── components/
-            ├── Header.tsx          # Network indicator, CIP-30 wallet & Blockfrost settings trigger
+            ├── Header.tsx          # Network indicator, CIP-30 wallet & multi-provider Settings modal
             ├── VaultDashboard.tsx  # Live balance, UTxOs, on-chain nonce & Thread NFT status
             ├── SendRotatePanel.tsx # WOTS+ spend & key rotation with PendingNonceLock
             ├── StakingPanel.tsx    # Conway SPO pool selector, AlwaysAbstain DRep & reward claiming
@@ -197,17 +214,28 @@ pnpm test               # Runs 21 Vitest + local Scalus Plutus V3 tests
 ```bash
 cd web
 pnpm install
-cp .env.example .env    # Optional: set VITE_BLOCKFROST_API_KEY (or configure in UI Settings)
+cp .env.example .env    # Optional: dev proxy target / CSP extra origins
 pnpm run dev            # Starts Vite at http://localhost:5173
 ```
 
-Without entering a wallet seed, you can inspect the pre-configured **Demo Preprod PQ Vault** on-chain (`nftPolicyId: 910fdb30...`, `addr_test1xpklsdl600...`) or recover any deployed Vault by its 24-word seed phrase and Thread NFT Policy ID.
+Users can configure a **Blockfrost Preprod**, **Maestro Preprod**, or custom endpoint key directly inside the browser Settings modal without running a backend, or connect automatically to the local **Backend Proxy (`server/`)** (`Blockfrost Proxy` or zero-key `Koios Proxy`).
 
-To verify the production frontend bundle locally:
+To build and verify strict SRI + CSP + byte-for-byte build reproducibility locally:
 
 ```bash
 cd web
-pnpm run typecheck && pnpm run build
+pnpm run typecheck
+pnpm run build:reproducible
+```
+
+### 4. Hardened Backend Proxy (`server/`)
+
+```bash
+cd server
+pnpm install
+cp .env.example .env    # Configure optional BLOCKFROST_API_KEY, KOIOS_BASE_URL, PRIVATE_RELAY_ENDPOINTS
+pnpm run build
+pnpm start              # Serves web/dist with strict headers + /api/blockfrost, /api/koios, /api/relay/submit on :8787
 ```
 
 ### Environment Variables Reference
@@ -226,7 +254,19 @@ pnpm run typecheck && pnpm run build
 
 | Variable | Required For | Description |
 | --- | --- | --- |
-| `VITE_BLOCKFROST_API_KEY` | Optional | Default Preprod Blockfrost key preloaded by Vite (users can override or enter one at runtime in Settings) |
+| `VITE_BLOCKFROST_API_KEY` | Optional (Local dev only) | Optional dev convenience key (never set in production builds; use UI Settings or `server/` instead) |
+| `VITE_BACKEND_PROXY_TARGET` | Optional (`pnpm run dev`) | Local dev `/api` proxy target (default `http://127.0.0.1:8787`) |
+| `VITE_CSP_EXTRA_CONNECT_SRC` | Optional | Extra origins appended to `connect-src` in the built CSP `<meta>` tag |
+
+#### `server/.env` (copy from [`server/.env.example`](./server/.env.example))
+
+| Variable | Required For | Description |
+| --- | --- | --- |
+| `BLOCKFROST_API_KEY` | Optional (`/api/blockfrost/*`) | Server-side Blockfrost key (never exposed to browser) |
+| `KOIOS_BASE_URL` / `KOIOS_TOKEN` | Optional (`/api/koios/*`) | Koios Preprod reverse proxy URL (defaults to `https://preprod.koios.rest/api/v1`) and optional Bearer token |
+| `PRIVATE_RELAY_ENDPOINTS` | Optional (`/api/relay/submit`) | Comma-separated private SPO `cardano-submit-api` or Ogmios URLs (with optional mTLS certs) |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | Rate limiting | Sliding-window per-IP request quota (defaults `120` req / `60000` ms) |
+| `SERVE_STATIC` / `STATIC_DIR` | Static hosting | Serves `../web/dist` with strict CSP + security headers (`true` by default) |
 
 ---
 
@@ -317,13 +357,18 @@ cd onchain && aiken check
 # 2. TypeScript SDK + Scalus Plutus V3 evaluator tests (6 test files, 21/21 tests)
 cd ../offchain && pnpm run typecheck && pnpm run build && pnpm test
 
-# 3. Web dApp TypeScript + Vite build
-cd ../web && pnpm run typecheck && pnpm run build
+# 3. Hardened Backend Proxy tests (5/5 Vitest tests)
+cd ../server && pnpm run typecheck && pnpm run build && pnpm test
+
+# 4. Web dApp TypeScript + Reproducible Build + SRI/CSP manifest check
+cd ../web && pnpm run typecheck && pnpm run build:reproducible
 ```
 
 What each suite verifies:
 - **`onchain/` (`38` Aiken checks)**: `thread_nft` (7), `wallet` (22), `wallet_pq` (8, including TTL/withdrawal/certificate tamper rejection), `ref_lock` (1).
 - **`offchain/` (`21` Vitest + Scalus tests)**: `crypto.test.ts` (Blake2b-256 golden match & HD derivation), `datum.test.ts` (CBOR round-trips), `blueprint.test.ts` (parameterized hashes & addresses), `wallet.test.ts` (v1 Scalus VM eval), `private-submitter.test.ts` (failover, TTL, zero-leak eval), `wots.test.ts` (WOTS+ tamper checks, 1-tx `initVault`, Conway delegation, and `claimRewards` with simulated `amount > 0` in Scalus).
+- **`server/` (`5` Vitest tests)**: strict CSP & security headers, `/api/health` zero-secret reporting, allowlisted `/api/blockfrost/*` & `/api/koios/*` proxying (`403` on disallowed routes), `/api/relay/submit` via `PrivateRelaySubmitter`, and `429` sliding-window rate limits.
+- **`web/` (`build:reproducible`)**: dual clean builds with identical SHA-256 hashes (`dist/build-manifest.json`), verified `sha384-...` SRI tags, and strict CSP meta tag.
 
 ### Live Cardano Preprod E2E Suites
 

@@ -35,10 +35,14 @@ pnpm run typecheck
 pnpm run build
 pnpm test
 
-# 3. Rebuild the Safe-style web dApp (consumes @cardano-prerot/scw-offchain via file:../offchain)
+# 3. Hardened backend proxy checks
+cd ../server
+pnpm run typecheck && pnpm run build && pnpm test
+
+# 4. Rebuild and verify deterministic SRI/CSP frontend bundle (web/ consumes @cardano-prerot/scw-offchain via file:../offchain)
 cd ../web
 pnpm run typecheck
-pnpm run build
+pnpm run build:reproducible
 ```
 
 > **Note:** If you modify package `exports` or add dependencies in `offchain/package.json`, run `pnpm install` inside `web/` so Vite and TypeScript resolve the updated package layout.
@@ -72,8 +76,11 @@ cd onchain && aiken check
 # 2. Off-chain SDK + local Scalus Plutus V3 VM suite (6 files, 21/21 tests)
 cd ../offchain && pnpm run typecheck && pnpm run build && pnpm test
 
-# 3. Web frontend TypeScript & Vite production build
-cd ../web && pnpm run typecheck && pnpm run build
+# 3. Backend proxy unit suite (5/5 tests)
+cd ../server && pnpm run typecheck && pnpm run build && pnpm test
+
+# 4. Web frontend TypeScript & Reproducible SRI/CSP production build
+cd ../web && pnpm run typecheck && pnpm run build:reproducible
 ```
 
 ### Live Preprod E2E Verification
@@ -89,7 +96,7 @@ When changing validators, datum/redeemer codecs, staking certificates, or transa
 
 ## 5. Security, Secrets & Responsible Disclosure
 
-- **Never commit secrets or local state**: `.env`, `offchain/.env`, `web/.env`, `web/.env.local`, `wallet-config.json`, `wallet-pq-config.json`, mnemonics, and Blockfrost API keys are gitignored and must never appear in commits, PR descriptions, screenshots, or logs.
+- **Never commit secrets or local state**: `.env`, `offchain/.env`, `web/.env`, `web/.env.local`, `server/.env`, `wallet-config.json`, `wallet-pq-config.json`, mnemonics, and Blockfrost API keys are gitignored and must never appear in commits, PR descriptions, screenshots, or logs. Never embed an operator `BLOCKFROST_API_KEY` into `web/dist/`.
 - **Browser Keystore Hygiene**: Never persist unencrypted seed phrases or private keys in `localStorage`/`sessionStorage`, and maintain the explicit rejection of plaintext seed fields in `parseImportedVaultJson` ([`web/src/lib/keystore.ts`](./web/src/lib/keystore.ts)).
 - **Reporting Vulnerabilities**: If you discover a cryptographic flaw, Plutus V3 validator bypass, or key-leak bug, **do not open a public issue or PR with exploit details**. Contact the repository maintainer privately (`@jimcase`) with reproduction steps and affected commit hash so a fix can be coordinated before disclosure.
 

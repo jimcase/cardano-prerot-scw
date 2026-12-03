@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:reproducible": "node scripts/verify-reproducible-build.mjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },

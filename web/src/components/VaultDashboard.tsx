@@ -15,12 +15,14 @@ import {
 import {
   cardanoscanAddressUrl,
   cardanoscanTxUrl,
-  createPreprodProvider,
+  createChainProvider,
   depositToVaultWithCip30,
   formatAda,
   formatWalletError,
+  isProviderConfigured,
   shortenHash,
   type LiveVaultSnapshot,
+  type ProviderConfig,
 } from "../lib/cardano";
 import type { StoredVaultRecord } from "../lib/keystore";
 
@@ -29,7 +31,7 @@ interface VaultDashboardProps {
   snapshot: LiveVaultSnapshot | null;
   loading: boolean;
   loadError: string | null;
-  blockfrostKey: string;
+  providerConfig: ProviderConfig;
   cip30Wallet: BrowserWallet | null;
   onRefresh: () => Promise<void>;
   onTxSubmitted: (txHash: string, message: string) => void;
@@ -40,7 +42,7 @@ export function VaultDashboard({
   snapshot,
   loading,
   loadError,
-  blockfrostKey,
+  providerConfig,
   cip30Wallet,
   onRefresh,
   onTxSubmitted,
@@ -71,7 +73,7 @@ export function VaultDashboard({
     setDepositing(true);
     try {
       const lovelace = Math.round(adaNum * 1_000_000).toString();
-      const fetcher = createPreprodProvider(blockfrostKey);
+      const fetcher = createChainProvider(providerConfig);
       const txHash = await depositToVaultWithCip30({
         wallet: cip30Wallet,
         fetcher,
@@ -103,9 +105,9 @@ export function VaultDashboard({
           <div className="mt-1 text-xs text-slate-400">
             {snapshot
               ? `+ ${formatAda(snapshot.totalStateLovelace, 2)} tADA locked with Thread NFT`
-              : blockfrostKey
+              : isProviderConfigured(providerConfig)
                 ? "Click refresh to query Preprod"
-                : "Set a Blockfrost key to inspect on-chain state"}
+                : "Configure a Preprod provider in Network Settings"}
           </div>
         </div>
 
@@ -160,7 +162,7 @@ export function VaultDashboard({
             <button
               type="button"
               onClick={() => void onRefresh()}
-              disabled={loading || !blockfrostKey}
+              disabled={loading || !isProviderConfigured(providerConfig)}
               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -267,7 +269,7 @@ export function VaultDashboard({
 
           <button
             type="submit"
-            disabled={depositing || !cip30Wallet || !blockfrostKey}
+            disabled={depositing || !cip30Wallet || !isProviderConfigured(providerConfig)}
             className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-500 px-4 py-2.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {depositing ? "Signing & Submitting..." : "Deposit to PQ Vault"}
