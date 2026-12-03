@@ -25,6 +25,7 @@
     "preprod:e2e": "tsx scripts/e2e-preprod.ts",
     "preprod:e2e-pq": "tsx scripts/e2e-preprod-pq.ts",
     "preprod:e2e-pq-hardened": "tsx scripts/e2e-preprod-pq-hardened.ts",
+    "preprod:e2e-pq-staking": "tsx scripts/e2e-preprod-pq-staking.ts",
     "preprod:e2e-batch-close": "tsx scripts/e2e-preprod-batch-close.ts"
   },
   "dependencies": {

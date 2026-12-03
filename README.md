@@ -124,13 +124,14 @@ cardano-prerot-scw/
 │       ├── e2e-preprod.ts             # Phase 3: full v1 Preprod E2E lifecycle test
 │       ├── e2e-preprod-batch-close.ts # Phase 3: multi-asset 8-UTxO batching + Close
 │       ├── e2e-preprod-pq.ts          # Phase 4: live Preprod Migrate + WOTS+ E2E test
-│       └── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
+│       ├── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
+│       └── e2e-preprod-pq-staking.ts  # Phase 4: 1-tx initVault + SPO & Conway DRep delegation
 └── web/                            # Safe-style Cardano PQ Vault dApp (Vite + React + CIP-30)
     ├── vite.config.ts              # Vite + Tailwind v4 + WebCrypto/WASM/lodash-es config
     └── src/
         ├── lib/keystore.ts         # Client-side 24-word WOTS+ seed & AES-256-GCM localStorage
-        ├── lib/cardano.ts          # CIP-30 wallet adapter, Blockfrost Preprod & live inspection
-        └── components/             # VaultDashboard, SendRotatePanel, CreateRecoverClosePanel
+        ├── lib/cardano.ts          # CIP-30 wallet adapter, Blockfrost Preprod & staking queries
+        └── components/             # VaultDashboard, SendRotatePanel, StakingPanel, CreateRecoverClosePanel
 ```
 
 ### Browser / CIP-30 SDK (`@cardano-prerot/scw-offchain/browser`)
@@ -158,6 +159,18 @@ const init = await PqPreRotWallet.initVault({
   initialVaultLovelace: "10000000",
   submit: true,
 });
+
+// Post-Quantum Staking: delegate SPO + Conway AlwaysAbstain DRep with 1 WOTS+ signature
+const pqWallet = new PqPreRotWallet(wotsKeys, init.config, {
+  fetcher: blockfrostProvider,
+  submitter: cip30,
+  useLocalEvaluator: true,
+  network: "preprod",
+  fundingWallet: cip30,
+  submit: true,
+});
+await pqWallet.delegateStake(poolId, { alwaysAbstain: null }, { invalidHereafter: tip + 600 });
+await pqWallet.claimRewards(undefined, { invalidHereafter: tip + 600 }); // auto-compounds rewards
 ```
 
 ---
@@ -180,7 +193,7 @@ pnpm install
 pnpm run sync:blueprint
 pnpm run typecheck
 pnpm run build
-pnpm test # 20/20 Vitest + Scalus Plutus V3 tests
+pnpm test # 21/21 Vitest + Scalus Plutus V3 tests
 ```
 
 ### Safe-Style Web dApp (`web/`, CIP-30 + Preprod)
@@ -202,6 +215,7 @@ pnpm run preprod:e2e             # Phase 1-3: initWallet, ref_lock, 5x spendAndR
 pnpm run preprod:e2e-batch-close # Phase 3: 1000 PREROT_TEST + 8-UTxO batch spend + full Close
 pnpm run preprod:e2e-pq          # Phase 4: wallet_pq setup, atomic Migrate, 2x live WOTS+ spends, recovery
 pnpm run preprod:e2e-pq-hardened # Phase 4: hardened WOTS+ with invalidHereafter TTL, tight ExUnits & PqClose
+pnpm run preprod:e2e-pq-staking  # Phase 4: 1-tx initVault, SPO + AlwaysAbstain DRep delegation, PqClose
 ```
 
 ---
@@ -234,6 +248,9 @@ pnpm run preprod:e2e-pq-hardened # Phase 4: hardened WOTS+ with invalidHereafter
 | **4 (Hardened)** | WOTS+ `spendAndRotate` (`nonce 0 -> 1`, TTL `140610035`) | `dd94c7a0e266aa8f7223b053941ffb5d25eb81806cf8edf5d51510a741d28e80` |
 | **4 (Hardened)** | WOTS+ `spendAndRotate` (`nonce 1 -> 2`, TTL `140610053`) | `b285d144ffe53803162d1b9f690d88b2b51fea3559af89deea1c453dc04b850d` |
 | **4 (Hardened)** | `PqClose` (WOTS+ burn NFT + TTL + full sweep, `0` holders) | `a709d627506fdf3542add836e75e6868a1e3acb1432411baf0a0159c3e4ae555` |
+| **4 (Staking)** | `initVault()` 1-tx Safe deploy (Thread NFT `96b21b19...`) | `842e6fe890eec799ce42daa09fabcf8584bdc2f54a9a2e663969b4a8c450a301` |
+| **4 (Staking)** | `delegateStake()` (SPO `pool1wn6a6f23...` + `AlwaysAbstain` DRep) | `14c065ac5095499f592288608932406067ba79528d5029a25dd7fa34880e9cf4` |
+| **4 (Staking)** | `PqClose` cleanup (`0` Thread NFT holders) | `cbdb1f62324286cd76ef1011fbabe1760ce232d02925217917be2141bec522f2` |
 
 ### Benchmarks on Live Preprod (Reference Script)
 
@@ -245,4 +262,6 @@ pnpm run preprod:e2e-pq-hardened # Phase 4: hardened WOTS+ with invalidHereafter
 | **v2 WOTS+ Baseline (`NOOP` budget)** | `2` spend (`5.83M` mem) + `1` reward (`5.83M` mem) | `3,006 B` | `2.060554` | Functional before `ExUnits` tightening |
 | **v2 WOTS+ Hardened Cycle 1 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,024,298 mem / 1.00B cpu`) | `3,013 B` | `0.591871` | **-71.3% fee** via `createFixedBudgetEvaluator` + `invalidHereafter` |
 | **v2 WOTS+ Hardened Cycle 2 (TTL)** | `2` spend (`42,846 mem / 18.04M cpu`) + `1` reward (`3,300,000 mem / 1.15B cpu`) | `3,013 B` | `0.618278` | Verified on Preprod + zero-state recovery at `nonce = 2` |
+| **v2 WOTS+ `initVault` (1-Tx Deploy)** | `1` mint + `1` cert + RefScript output | `7,808 B` | `0.503008` | Full PQ Vault + stake reg + RefScript in 1 tx |
+| **v2 WOTS+ `delegateStake` (SPO + DRep)** | `2` spend (`42,846 mem`) + `2` cert (`30,479 mem`) + `1` reward (`3,032,009 mem`) | `3,085 B` | `0.600729` | Active SPO `pool1wn6a6f23...` + `drep_always_abstain` verified in Blockfrost |
 | **v2 WOTS+ Hardened `PqClose` (TTL)** | `2` spend + `1` mint (`32,233 mem`) + `1` reward (`2,712,180 mem / 888.65M cpu`) | `3,244 B` | `0.578257` | Thread NFT burned, `0` holders, full Vault sweep |

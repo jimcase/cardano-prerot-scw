@@ -51,6 +51,15 @@ export interface LiveVaultSnapshot {
   nativeAssets: NativeAssetBalance[];
 }
 
+export interface LiveStakingInfo {
+  registered: boolean;
+  active: boolean;
+  poolId: string | null;
+  drepId: string | null;
+  controlledAmount: bigint;
+  withdrawableRewards: bigint;
+}
+
 export function cardanoscanTxUrl(txHash: string): string {
   return `https://preprod.cardanoscan.io/transaction/${txHash}`;
 }
@@ -211,4 +220,54 @@ export async function depositToVaultWithCip30(params: {
   const unsignedTx = await txBuilder.complete();
   const signedTx = await params.wallet.signTx(unsignedTx, false);
   return params.wallet.submitTx(signedTx);
+}
+
+export async function fetchVaultStakingInfo(
+  apiKey: string,
+  rewardAddress: string
+): Promise<LiveStakingInfo> {
+  const res = await fetch(
+    `https://cardano-preprod.blockfrost.io/api/v0/accounts/${rewardAddress}`,
+    { headers: { project_id: apiKey.trim() } }
+  );
+  if (res.status === 404) {
+    return {
+      registered: false,
+      active: false,
+      poolId: null,
+      drepId: null,
+      controlledAmount: 0n,
+      withdrawableRewards: 0n,
+    };
+  }
+  if (!res.ok) {
+    throw new Error(`Blockfrost /accounts failed: HTTP ${res.status}`);
+  }
+  const json = (await res.json()) as {
+    active?: boolean;
+    registered?: boolean;
+    pool_id?: string | null;
+    drep_id?: string | null;
+    controlled_amount?: string;
+    withdrawable_amount?: string;
+  };
+  return {
+    registered: json.registered ?? true,
+    active: Boolean(json.active),
+    poolId: json.pool_id ?? null,
+    drepId: json.drep_id ?? null,
+    controlledAmount: BigInt(json.controlled_amount ?? "0"),
+    withdrawableRewards: BigInt(json.withdrawable_amount ?? "0"),
+  };
+}
+
+export async function fetchPreprodPools(apiKey: string): Promise<string[]> {
+  const res = await fetch(
+    "https://cardano-preprod.blockfrost.io/api/v0/pools?count=6",
+    { headers: { project_id: apiKey.trim() } }
+  );
+  if (!res.ok) {
+    throw new Error(`Blockfrost /pools failed: HTTP ${res.status}`);
+  }
+  return (await res.json()) as string[];
 }

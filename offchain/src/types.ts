@@ -106,6 +106,8 @@ export interface TxActionOptions {
   invalidBefore?: number;
   /** Optional TTL slot boundary (recommended when submitting to private SPO mempools). */
   invalidHereafter?: number;
+  /** Optional staking reward withdrawal amount in lovelace (must match reward account balance). */
+  withdrawLovelace?: string;
   exUnits?: {
     spend?: Budget;
     withdraw?: Budget;

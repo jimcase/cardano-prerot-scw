@@ -6,7 +6,7 @@ import {
   type Budget,
   type UTxO,
 } from "@meshsdk/core";
-import { Crypto, Serialization } from "@meshsdk/core-cst";
+import { Crypto, Serialization, Cardano } from "@meshsdk/core-cst";
 import { blake2b } from "@noble/hashes/blake2b";
 import { bytesToHex } from "@noble/hashes/utils";
 import {
@@ -350,5 +350,148 @@ describe("Phase 4 Post-Quantum WOTS+ SDK & Scalus Verification", () => {
       initRes.unsignedTx as Serialization.TxCBOR
     );
     expect(parsedInit.body().outputs().length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("evaluates PQ WOTS+ delegateStake (SPO + AlwaysAbstain DRep) AND claimRewards (amount > 0) via Scalus Plutus V3 VM", async () => {
+    await Crypto.ready();
+    const provider = new InMemoryMockProvider();
+    const fundingWallet = new MeshWallet({
+      networkId: 0,
+      fetcher: provider,
+      submitter: provider,
+      key: { type: "mnemonic", words: TEST_MNEMONIC.split(" ") },
+    });
+    await fundingWallet.init();
+    const fundingAddr = await fundingWallet.getChangeAddress();
+
+    const seedRef = { txHash: "66".repeat(32), outputIndex: 0 };
+    const v1Cfg = deriveWalletScripts(seedRef, 0);
+    const pqConfig = derivePqWalletScripts(v1Cfg.nftPolicyId, 0);
+    const wotsManager = new WotsKeyManager(TEST_MNEMONIC);
+    const key0 = wotsManager.deriveKey(0, v1Cfg.nftPolicyId);
+    const nftUnit = `${v1Cfg.nftPolicyId}${STATE_TOKEN_NAME_HEX}`;
+
+    provider.setAddressUtxos(fundingAddr, [
+      {
+        input: { txHash: "77".repeat(32), outputIndex: 0 },
+        output: {
+          address: fundingAddr,
+          amount: [{ unit: "lovelace", quantity: "6000000" }],
+        },
+      },
+    ]);
+
+    const pqRefUtxo: UTxO = {
+      input: { txHash: "88".repeat(32), outputIndex: 0 },
+      output: {
+        address: fundingAddr,
+        amount: [{ unit: "lovelace", quantity: "35000000" }],
+        scriptRef: resolveScriptRef({
+          code: pqConfig.walletScriptCbor,
+          version: "V3",
+        }),
+        scriptHash: pqConfig.walletScriptHash,
+      },
+    };
+    provider.registerUtxo(pqRefUtxo);
+    pqConfig.refScriptUtxo = { txHash: "88".repeat(32), outputIndex: 0 };
+
+    const pqDatum0 = serializeData(
+      encodePqWalletDatum({
+        version: PQ_VERSION,
+        nextPkRoot: key0.pkRootHex,
+        nonce: 0,
+      }),
+      "Mesh"
+    );
+
+    provider.setAddressUtxos(pqConfig.walletAddress, [
+      {
+        input: { txHash: "99".repeat(32), outputIndex: 0 },
+        output: {
+          address: pqConfig.walletAddress,
+          amount: [
+            { unit: "lovelace", quantity: "2000000" },
+            { unit: nftUnit, quantity: "1" },
+          ],
+          plutusData: pqDatum0,
+        },
+      },
+      {
+        input: { txHash: "99".repeat(32), outputIndex: 1 },
+        output: {
+          address: pqConfig.walletAddress,
+          amount: [{ unit: "lovelace", quantity: "15000000" }],
+        },
+      },
+    ]);
+
+    const pqWallet = new PqPreRotWallet(wotsManager, pqConfig, {
+      fetcher: provider,
+      useLocalEvaluator: true,
+      network: "preprod",
+      fundingWallet,
+    });
+
+    // 1. Delegate to SPO + Conway AlwaysAbstain DRep with 1 WOTS+ signature + strict TTL
+    const poolId = Cardano.PoolId.fromKeyHash(
+      Crypto.Ed25519KeyHashHex("11".repeat(28))
+    );
+    const delegRes = await pqWallet.delegateStake(
+      poolId,
+      { alwaysAbstain: null },
+      { invalidBefore: 100_000, invalidHereafter: 200_000 }
+    );
+    expect(delegRes.signedTx).toBeTruthy();
+
+    const parsedDeleg = Serialization.Transaction.fromCbor(
+      delegRes.unsignedTx as Serialization.TxCBOR
+    );
+    expect(parsedDeleg.body().requiredSigners()?.size() ?? 0).toBe(0);
+    expect(parsedDeleg.body().certs()?.size()).toBe(2);
+    expect(Number(parsedDeleg.body().fee())).toBeLessThan(800_000);
+
+    const localEval = createLocalEvaluator(provider, "preprod");
+    const delegEval = await localEval.evaluateTx(delegRes.unsignedTx);
+    const certEvals = delegEval.filter((a) => a.tag === "CERT");
+    expect(certEvals).toHaveLength(2);
+    expect(certEvals[0]!.budget.mem).toBeLessThan(150_000);
+    expect(delegEval.find((a) => a.tag === "REWARD")).toBeDefined();
+
+    // 2. Claim staking rewards > 0 (fetching from mock account + explicit auto-compounding)
+    provider.setAccountInfo(pqConfig.rewardAddress, {
+      active: true,
+      poolId,
+      balance: "17000000",
+      rewards: "5000000",
+      withdrawals: "0",
+    });
+
+    const claimExternalRes = await pqWallet.claimRewards(fundingAddr, {
+      invalidHereafter: 200_000,
+    });
+    expect(claimExternalRes.claimedLovelace).toBe("5000000");
+    const parsedClaimExt = Serialization.Transaction.fromCbor(
+      claimExternalRes.unsignedTx as Serialization.TxCBOR
+    );
+    expect(parsedClaimExt.body().withdrawals()?.size).toBe(1);
+    expect(Number(parsedClaimExt.body().fee())).toBeLessThan(700_000);
+
+    const claimCompoundRes = await pqWallet.claimRewards(undefined, {
+      rewardsLovelace: "5000000",
+    });
+    const parsedCompound = Serialization.Transaction.fromCbor(
+      claimCompoundRes.unsignedTx as Serialization.TxCBOR
+    );
+    const compoundOutToVault = parsedCompound
+      .body()
+      .outputs()
+      .some(
+        (o) =>
+          o.address().toBech32() === pqConfig.walletAddress &&
+          o.amount().coin() > 3_500_000n &&
+          !o.datum()
+      );
+    expect(compoundOutToVault).toBe(true);
   });
 });

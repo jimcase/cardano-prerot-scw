@@ -4,6 +4,7 @@ import {
   type Action,
   type Asset,
   type Budget,
+  type DRep,
   type Data,
   type IEvaluator,
   type IFetcher,
@@ -59,6 +60,7 @@ const DEFAULT_PQ_WITHDRAW_BUDGET: Budget = {
   steps: 1_150_000_000,
 };
 const DEFAULT_PQ_MINT_BUDGET: Budget = { mem: 180_000, steps: 65_000_000 };
+const DEFAULT_PQ_CERT_BUDGET: Budget = { mem: 65_000, steps: 25_000_000 };
 const DEFAULT_PQ_STATE_LOVELACE = "2000000";
 const DEFAULT_PQ_REF_SCRIPT_LOVELACE = "35000000";
 
@@ -95,7 +97,7 @@ function createFixedBudgetEvaluator(budgets: FixedBudgets): IEvaluator {
             : tag === "MINT"
               ? (budgets.mint ?? DEFAULT_PQ_MINT_BUDGET)
               : tag === "CERT"
-                ? (budgets.cert ?? { mem: 200_000, steps: 60_000_000 })
+                ? (budgets.cert ?? DEFAULT_PQ_CERT_BUDGET)
                 : budgets.spend;
         return {
           index: Number(r.index()),
@@ -588,17 +590,18 @@ export class PqPreRotWallet {
     txBuilder.txInRedeemerValue(mConStr0([]), "Mesh", exUnits);
   }
 
-  private attachWithdrawZero(
+  private attachWithdraw(
     txBuilder: MeshTxBuilder,
     redeemer: Data,
-    exUnits: Budget
+    exUnits: Budget,
+    lovelaceAmount = "0"
   ): void {
     const ref = this.config.refScriptUtxo;
     const scriptSize = String(this.config.walletScriptCbor.length / 2);
 
     txBuilder
       .withdrawalPlutusScriptV3()
-      .withdrawal(this.config.rewardAddress, "0");
+      .withdrawal(this.config.rewardAddress, lovelaceAmount);
 
     if (ref) {
       txBuilder.withdrawalTxInReference(
@@ -611,6 +614,27 @@ export class PqPreRotWallet {
       txBuilder.withdrawalScript(this.config.walletScriptCbor);
     }
     txBuilder.withdrawalRedeemerValue(redeemer, "Mesh", exUnits);
+  }
+
+  private attachCertificateWitness(
+    txBuilder: MeshTxBuilder,
+    exUnits: Budget
+  ): void {
+    const ref = this.config.refScriptUtxo;
+    const scriptSize = String(this.config.walletScriptCbor.length / 2);
+
+    if (ref) {
+      txBuilder.certificateTxInReference(
+        ref.txHash,
+        ref.outputIndex,
+        scriptSize,
+        this.config.walletScriptHash,
+        "V3"
+      );
+    } else {
+      txBuilder.certificateScript(this.config.walletScriptCbor, "V3");
+    }
+    txBuilder.certificateRedeemerValue(mConStr0([]), "Mesh", exUnits);
   }
 
   private async resolveFundingContext(options?: TxActionOptions): Promise<{
@@ -718,7 +742,7 @@ export class PqPreRotWallet {
       }
 
       const adjustTag = (
-        tag: "SPEND" | "REWARD" | "MINT",
+        tag: "SPEND" | "REWARD" | "MINT" | "CERT",
         allocated: Budget,
         isExplicit: boolean
       ): { budget: Budget; changed: boolean } => {
@@ -769,8 +793,16 @@ export class PqPreRotWallet {
       const nextMint = curBudgets.mint
         ? adjustTag("MINT", curBudgets.mint, Boolean(explicitExUnits?.mint))
         : { budget: undefined, changed: false };
+      const nextCert = curBudgets.cert
+        ? adjustTag("CERT", curBudgets.cert, Boolean(explicitExUnits?.cert))
+        : { budget: undefined, changed: false };
 
-      if (!nextSpend.changed && !nextReward.changed && !nextMint.changed) {
+      if (
+        !nextSpend.changed &&
+        !nextReward.changed &&
+        !nextMint.changed &&
+        !nextCert.changed
+      ) {
         return unsignedTx;
       }
 
@@ -778,7 +810,7 @@ export class PqPreRotWallet {
         spend: nextSpend.budget,
         reward: nextReward.budget,
         mint: nextMint.budget,
-        cert: curBudgets.cert,
+        cert: nextCert.budget,
       };
     }
 
@@ -835,10 +867,11 @@ export class PqPreRotWallet {
         this.attachScriptSpendInput(txBuilder, v, budgets.spend);
       }
 
-      this.attachWithdrawZero(
+      this.attachWithdraw(
         txBuilder,
         encodePqSpendAndRotateRedeemer(sigHex, nextKey.pkRootHex),
-        budgets.reward
+        budgets.reward,
+        options?.withdrawLovelace ?? "0"
       );
 
       const nextDatum = encodePqWalletDatum({
@@ -913,6 +946,276 @@ export class PqPreRotWallet {
     return this.spendAndRotate([], options);
   }
 
+  /**
+   * Delegate the PQ Vault's script stake credential to an SPO pool (and optionally a
+   * Conway DRep, defaulting to `alwaysAbstain` so staking rewards can be withdrawn later)
+   * using a single WOTS+ signature + nonce rotation.
+   */
+  async delegateStake(
+    poolId: string,
+    drep: DRep = { alwaysAbstain: null },
+    options?: TxActionOptions & { skipVoteDelegation?: boolean }
+  ): Promise<TxBuildResult> {
+    const synced = await this.syncWallet();
+    const nextKey = this.wotsKeys.deriveKey(
+      synced.currentNonce + 1,
+      this.config.nftPolicyId
+    );
+    const funding = await this.resolveFundingContext(options);
+
+    const richestVault = [...synced.vaultUtxos]
+      .filter((u) => getLovelace(u) >= 2_500_000n)
+      .sort((a, b) =>
+        getLovelace(b) > getLovelace(a) ? 1 : getLovelace(b) < getLovelace(a) ? -1 : 0
+      )[0];
+
+    const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
+    const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+    const certEx = options?.exUnits?.cert ?? DEFAULT_PQ_CERT_BUDGET;
+
+    const buildWithSig = async (
+      sigHex: string,
+      budgets: FixedBudgets
+    ): Promise<string> => {
+      const txBuilder = new MeshTxBuilder({
+        fetcher: this.fetcher,
+        submitter: this.submitter,
+        evaluator: createFixedBudgetEvaluator(budgets),
+      });
+
+      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
+      if (richestVault) {
+        this.attachScriptSpendInput(txBuilder, richestVault, budgets.spend);
+      }
+
+      txBuilder.delegateStakeCertificate(this.config.rewardAddress, poolId);
+      this.attachCertificateWitness(
+        txBuilder,
+        budgets.cert ?? DEFAULT_PQ_CERT_BUDGET
+      );
+
+      if (!options?.skipVoteDelegation) {
+        txBuilder.voteDelegationCertificate(drep, this.config.rewardAddress);
+        this.attachCertificateWitness(
+          txBuilder,
+          budgets.cert ?? DEFAULT_PQ_CERT_BUDGET
+        );
+      }
+
+      this.attachWithdraw(
+        txBuilder,
+        encodePqSpendAndRotateRedeemer(sigHex, nextKey.pkRootHex),
+        budgets.reward,
+        options?.withdrawLovelace ?? "0"
+      );
+
+      const nextDatum = encodePqWalletDatum({
+        version: synced.datum.version,
+        nextPkRoot: nextKey.pkRootHex,
+        nonce: synced.datum.nonce + 1,
+      });
+
+      const preservedStateAmount: Asset[] = synced.stateUtxo.output.amount.map(
+        (a) => ({ unit: a.unit, quantity: a.quantity })
+      );
+
+      txBuilder
+        .txOut(this.config.walletAddress, preservedStateAmount)
+        .txOutInlineDatumValue(nextDatum);
+
+      if (!richestVault && funding.feeUtxos.length > 0) {
+        txBuilder.selectUtxosFrom(funding.feeUtxos);
+      }
+      if (options?.invalidBefore !== undefined) {
+        txBuilder.invalidBefore(options.invalidBefore);
+      }
+      if (options?.invalidHereafter !== undefined) {
+        txBuilder.invalidHereafter(options.invalidHereafter);
+      }
+
+      txBuilder
+        .txInCollateral(
+          funding.collateralUtxo.input.txHash,
+          funding.collateralUtxo.input.outputIndex,
+          funding.collateralUtxo.output.amount,
+          funding.collateralUtxo.output.address
+        )
+        .changeAddress(
+          options?.changeAddress ??
+            (richestVault
+              ? this.config.walletAddress
+              : (funding.fundingChangeAddress ?? this.config.walletAddress))
+        );
+
+      return txBuilder.complete();
+    };
+
+    const unsignedTx = await this.executeTwoPassWotsBuild(
+      synced.datum.nonce,
+      { spend: spendEx, reward: withdrawEx, cert: certEx },
+      options?.exUnits,
+      buildWithSig
+    );
+
+    const signedTx = funding.wallet
+      ? await funding.wallet.signTx(unsignedTx, true)
+      : unsignedTx;
+
+    let txHash: string | undefined;
+    if (options?.submit ?? this.autoSubmit) {
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        funding.wallet
+      );
+    }
+
+    return { unsignedTx, signedTx, txHash };
+  }
+
+  /**
+   * Claim accumulated staking rewards from `rewardAddress` via a WOTS+ authorized
+   * withdrawal (`amount > 0`) while rotating `nonce -> nonce + 1`.
+   *
+   * When `destinationAddress` is omitted, rewards auto-compound back into the PQ Vault.
+   */
+  async claimRewards(
+    destinationAddress?: string,
+    options?: TxActionOptions & { rewardsLovelace?: string }
+  ): Promise<TxBuildResult & { claimedLovelace: string }> {
+    const accountRewards =
+      options?.rewardsLovelace ??
+      (await this.fetcher.fetchAccountInfo(this.config.rewardAddress)).rewards;
+
+    const rewardsBig = BigInt(accountRewards);
+    if (rewardsBig <= 0n) {
+      throw new Error(
+        `No withdrawable staking rewards available at ${this.config.rewardAddress}`
+      );
+    }
+
+    const synced = await this.syncWallet();
+    const nextKey = this.wotsKeys.deriveKey(
+      synced.currentNonce + 1,
+      this.config.nftPolicyId
+    );
+    const funding = await this.resolveFundingContext(options);
+
+    // Rewards >= 2.5 ADA cleanly cover fee + min-UTxO change without touching Vault principal
+    const needsFeeSupport = rewardsBig < 2_500_000n;
+    const richestVault = needsFeeSupport
+      ? [...synced.vaultUtxos]
+          .filter((u) => getLovelace(u) >= 2_500_000n)
+          .sort((a, b) =>
+            getLovelace(b) > getLovelace(a)
+              ? 1
+              : getLovelace(b) < getLovelace(a)
+                ? -1
+                : 0
+          )[0]
+      : undefined;
+
+    const spendEx = options?.exUnits?.spend ?? this.spendExUnits;
+    const withdrawEx = options?.exUnits?.withdraw ?? this.withdrawExUnits;
+
+    const buildWithSig = async (
+      sigHex: string,
+      budgets: FixedBudgets
+    ): Promise<string> => {
+      const txBuilder = new MeshTxBuilder({
+        fetcher: this.fetcher,
+        submitter: this.submitter,
+        evaluator: createFixedBudgetEvaluator(budgets),
+      });
+
+      this.attachScriptSpendInput(txBuilder, synced.stateUtxo, budgets.spend);
+      if (richestVault) {
+        this.attachScriptSpendInput(txBuilder, richestVault, budgets.spend);
+      }
+
+      this.attachWithdraw(
+        txBuilder,
+        encodePqSpendAndRotateRedeemer(sigHex, nextKey.pkRootHex),
+        budgets.reward,
+        rewardsBig.toString()
+      );
+
+      const nextDatum = encodePqWalletDatum({
+        version: synced.datum.version,
+        nextPkRoot: nextKey.pkRootHex,
+        nonce: synced.datum.nonce + 1,
+      });
+
+      const preservedStateAmount: Asset[] = synced.stateUtxo.output.amount.map(
+        (a) => ({ unit: a.unit, quantity: a.quantity })
+      );
+
+      txBuilder
+        .txOut(this.config.walletAddress, preservedStateAmount)
+        .txOutInlineDatumValue(nextDatum);
+
+      if (destinationAddress && richestVault) {
+        txBuilder.txOut(destinationAddress, [
+          { unit: "lovelace", quantity: rewardsBig.toString() },
+        ]);
+      }
+
+      if (needsFeeSupport && !richestVault && funding.feeUtxos.length > 0) {
+        txBuilder.selectUtxosFrom(funding.feeUtxos);
+      }
+      if (options?.invalidBefore !== undefined) {
+        txBuilder.invalidBefore(options.invalidBefore);
+      }
+      if (options?.invalidHereafter !== undefined) {
+        txBuilder.invalidHereafter(options.invalidHereafter);
+      }
+
+      const targetChange =
+        options?.changeAddress ??
+        (destinationAddress && !richestVault
+          ? destinationAddress
+          : this.config.walletAddress);
+
+      txBuilder
+        .txInCollateral(
+          funding.collateralUtxo.input.txHash,
+          funding.collateralUtxo.input.outputIndex,
+          funding.collateralUtxo.output.amount,
+          funding.collateralUtxo.output.address
+        )
+        .changeAddress(targetChange);
+
+      return txBuilder.complete();
+    };
+
+    const unsignedTx = await this.executeTwoPassWotsBuild(
+      synced.datum.nonce,
+      { spend: spendEx, reward: withdrawEx },
+      options?.exUnits,
+      buildWithSig
+    );
+
+    const signedTx = funding.wallet
+      ? await funding.wallet.signTx(unsignedTx, true)
+      : unsignedTx;
+
+    let txHash: string | undefined;
+    if (options?.submit ?? this.autoSubmit) {
+      txHash = await submitSignedTransaction(
+        signedTx,
+        this.submitter,
+        funding.wallet
+      );
+    }
+
+    return {
+      unsignedTx,
+      signedTx,
+      txHash,
+      claimedLovelace: rewardsBig.toString(),
+    };
+  }
+
   async closeWallet(
     destinationAddress: string,
     threadNftScriptCbor?: string,
@@ -944,7 +1247,7 @@ export class PqPreRotWallet {
       for (const v of synced.vaultUtxos) {
         this.attachScriptSpendInput(txBuilder, v, budgets.spend);
       }
-      this.attachWithdrawZero(
+      this.attachWithdraw(
         txBuilder,
         encodePqCloseRedeemer(sigHex),
         budgets.reward

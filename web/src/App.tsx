@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Landmark,
   LayoutDashboard,
   PlusSquare,
   Send,
@@ -13,13 +14,16 @@ import {
 import { Header } from "./components/Header";
 import { VaultDashboard } from "./components/VaultDashboard";
 import { SendRotatePanel } from "./components/SendRotatePanel";
+import { StakingPanel } from "./components/StakingPanel";
 import { CreateRecoverClosePanel } from "./components/CreateRecoverClosePanel";
 import {
   DEMO_PREPROD_VAULT_RECORD,
   cardanoscanTxUrl,
   createPreprodProvider,
+  fetchVaultStakingInfo,
   inspectVaultOnChain,
   shortenHash,
+  type LiveStakingInfo,
   type LiveVaultSnapshot,
 } from "./lib/cardano";
 import {
@@ -33,7 +37,7 @@ import {
   type StoredVaultRecord,
 } from "./lib/keystore";
 
-type MainTab = "overview" | "send" | "manage";
+type MainTab = "overview" | "send" | "staking" | "manage";
 
 export function App() {
   const [blockfrostKey, setBlockfrostKey] = useState<string>(() =>
@@ -53,6 +57,7 @@ export function App() {
   const [cip30NetworkId, setCip30NetworkId] = useState<number | null>(null);
 
   const [snapshot, setSnapshot] = useState<LiveVaultSnapshot | null>(null);
+  const [stakingInfo, setStakingInfo] = useState<LiveStakingInfo | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [snapshotErr, setSnapshotErr] = useState<string | null>(null);
   const [txBanner, setTxBanner] = useState<{
@@ -98,6 +103,7 @@ export function App() {
   const refreshVaultState = useCallback(async () => {
     if (!blockfrostKey) {
       setSnapshot(null);
+      setStakingInfo(null);
       setSnapshotErr(null);
       return;
     }
@@ -105,10 +111,15 @@ export function App() {
     setSnapshotErr(null);
     try {
       const provider = createPreprodProvider(blockfrostKey);
-      const data = await inspectVaultOnChain(provider, activeVault.config);
+      const [data, staking] = await Promise.all([
+        inspectVaultOnChain(provider, activeVault.config),
+        fetchVaultStakingInfo(blockfrostKey, activeVault.config.rewardAddress),
+      ]);
       setSnapshot(data);
+      setStakingInfo(staking);
     } catch (err) {
       setSnapshot(null);
+      setStakingInfo(null);
       setSnapshotErr(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingSnapshot(false);
@@ -235,11 +246,11 @@ export function App() {
             )}
           </div>
 
-          <nav className="flex items-center gap-1.5">
+          <nav className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setActiveTab("overview")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
                 activeTab === "overview"
                   ? "bg-slate-800 text-cyan-300"
                   : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
@@ -251,7 +262,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setActiveTab("send")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
                 activeTab === "send"
                   ? "bg-slate-800 text-cyan-300"
                   : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
@@ -262,8 +273,20 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab("staking")}
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
+                activeTab === "staking"
+                  ? "bg-slate-800 text-cyan-300"
+                  : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+              }`}
+            >
+              <Landmark className="h-3.5 w-3.5" />
+              Staking &amp; Rewards
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab("manage")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-medium transition ${
                 activeTab === "manage"
                   ? "bg-slate-800 text-cyan-300"
                   : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
@@ -301,6 +324,20 @@ export function App() {
             onTxSubmitted={(txHash, message) => {
               setTxBanner({ txHash, message });
               setActiveTab("overview");
+            }}
+          />
+        )}
+
+        {activeTab === "staking" && (
+          <StakingPanel
+            vault={activeVault}
+            stakingInfo={stakingInfo}
+            blockfrostKey={blockfrostKey}
+            cip30Wallet={cip30Wallet}
+            cip30Address={cip30Address}
+            onRefreshStaking={refreshVaultState}
+            onTxSubmitted={(txHash, message) => {
+              setTxBanner({ txHash, message });
             }}
           />
         )}

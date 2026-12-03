@@ -17,7 +17,12 @@ export class InMemoryMockProvider
 {
   private readonly addressUtxos = new Map<string, UTxO[]>();
   private readonly utxoByRef = new Map<string, UTxO>();
+  private readonly accounts = new Map<string, AccountInfo>();
   public readonly submittedTxs: string[] = [];
+
+  setAccountInfo(address: string, info: AccountInfo): void {
+    this.accounts.set(address, info);
+  }
 
   setAddressUtxos(address: string, utxos: UTxO[]): void {
     this.addressUtxos.set(address, utxos);
@@ -54,8 +59,12 @@ export class InMemoryMockProvider
     throw new Error("Mock protocol parameters not configured");
   }
 
-  async fetchAccountInfo(_address: string): Promise<AccountInfo> {
-    throw new Error("Not implemented in mock");
+  async fetchAccountInfo(address: string): Promise<AccountInfo> {
+    const info = this.accounts.get(address);
+    if (!info) {
+      throw new Error(`Account not found in mock: ${address}`);
+    }
+    return info;
   }
 
   async fetchAddressTxs(_address: string): Promise<TransactionInfo[]> {
