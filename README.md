@@ -1,6 +1,38 @@
 # cardano-prerot-scw
 
-Cardano **Smart Contract Wallet (SCW)** with **hash-committed key pre-rotation**, **direct-to-SPO private mempool support**, and a **live Phase 4 Post-Quantum WOTS+ validator** in **Aiken (Plutus V3)** and **TypeScript (Mesh SDK)**.
+**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), an on-chain **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`) with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
+
+**Stack:** Aiken `v1.1.23` (Plutus V3) · TypeScript / Mesh SDK `v1.9.2` · Scalus Local Plutus V3 VM · React `19` / Vite `6`  
+**License:** [`Apache-2.0`](./LICENSE) · **Status:** Preprod Verified · Unaudited Research / Reference Implementation
+
+---
+
+## Table of Contents
+
+- [3-Tier Quantum Defense Model](#3-tier-quantum-defense-model)
+- [Architecture Overview](#architecture-overview)
+  - [Phase 4 WOTS+ Post-Quantum Design](#phase-4-wots-post-quantum-design-onchainlibprerotwotsak--validatorswallet_pqak)
+  - [Conway Staking & Auto-Compounding Rewards](#conway-staking--auto-compounding-rewards)
+  - [Web dApp Security & Custody Model (`web/`)](#web-dapp-security--custody-model-web)
+- [Project Structure](#project-structure)
+- [Developer Setup (Quickstart)](#developer-setup-quickstart)
+  - [Prerequisites](#prerequisites)
+  - [1. On-Chain Validators (`onchain/`)](#1-on-chain-validators-onchain)
+  - [2. Off-Chain SDK (`offchain/`)](#2-off-chain-sdk-offchain)
+  - [3. Safe-Style Web dApp (`web/`)](#3-safe-style-web-dapp-web)
+  - [Environment Variables Reference](#environment-variables-reference)
+- [SDK Usage Examples](#sdk-usage-examples)
+  - [Private SPO Mempool & Zero-Leak Evaluation](#private-spo-mempool--zero-leak-evaluation-offchainsrcprivate-submitterts)
+  - [Browser / CIP-30 PQ Vault & Staking](#browser--cip-30-sdk-cardano-prerotscw-offchainbrowser)
+- [Testing & Live Preprod E2E Guide](#testing--live-preprod-e2e-guide)
+  - [Offline Unit & Local Plutus V3 VM Suites](#offline-unit--local-plutus-v3-vm-suites-0-tada)
+  - [Live Cardano Preprod E2E Suites](#live-cardano-preprod-e2e-suites)
+  - [Web dApp QA Checklist](#web-dapp-qa-checklist)
+- [Live Cardano Preprod Verification & Benchmarks](#live-cardano-preprod-verification)
+- [Roadmap & Ideas for Contributors](#roadmap--ideas-for-contributors)
+- [Security Disclaimer](#security-disclaimer)
+- [Contributing & Contributors](#contributing--contributors)
+- [License](#license)
 
 ---
 
@@ -30,41 +62,10 @@ Cardano **Smart Contract Wallet (SCW)** with **hash-committed key pre-rotation**
                │                                  │
                └──────────────┬───────────────────┘
                               ▼
-         withdraw-zero (reward = 0) runs ONCE per tx
+         withdraw-zero (reward >= 0) runs ONCE per tx
      • v1 (wallet.ak): blake2b_256(revealed_vkh) + extra_signatories
      • v2 (wallet_pq.ak): WOTS+ verify over compute_tx_sig_hash(tx)
      • Enforces Thread NFT returns to same address with nonce + 1
-```
-
-### Private SPO Mempool & Zero-Leak Evaluation (`offchain/src/private-submitter.ts`)
-
-```ts
-import {
-  PreRotWallet,
-  PrivateRelaySubmitter,
-} from "@cardano-prerot/scw-offchain";
-
-const submitter = new PrivateRelaySubmitter({
-  endpoints: [
-    "https://spo-relay-1.example/api/submit/tx",
-    "https://spo-relay-2.example/api/submit/tx",
-  ],
-  protocol: "cardano-submit-api", // or "ogmios"
-  tls: { ca, cert, key },         // optional mTLS
-});
-
-const wallet = new PreRotWallet(keyManager, config, {
-  fetcher: provider,
-  submitter,
-  useLocalEvaluator: true, // Runs Scalus locally; never leaks tx bodies to Blockfrost
-  network: "preprod",
-  fundingWallet,
-  submit: true,
-});
-
-await wallet.spendAndRotate(outputs, {
-  invalidHereafter: currentSlot + 900, // ~15-min bounded TTL for SPO inclusion
-});
 ```
 
 ### Phase 4 WOTS+ Post-Quantum Design (`onchain/lib/prerot/wots.ak` & `validators/wallet_pq.ak`)
@@ -74,12 +75,28 @@ await wallet.spendAndRotate(outputs, {
 - **Cycle-Free Hardened Signing Digest (`compute_tx_sig_hash`)**: Computed strictly over `(nft_policy_id, nonce, fee, sorted inputs, outputs, sorted mint, validity_range, sorted withdrawals, certificates)` — avoiding the circular dependency between `redeemer` and `script_data_hash` while eliminating malleability on TTL slots, stake withdrawals, or certificates. The off-chain `PqPreRotWallet` runs a deterministic 2-pass build (2,144-byte zero placeholder -> sign exact digest -> rebuild with real signature & verify digest invariance) combined with `createFixedBudgetEvaluator` and automatic Scalus `ExUnits` tightening (`~1.15x` safety margin), cutting live WOTS+ fees by **71.3%** (`2.060554 tADA` -> `0.591871 tADA`).
 - **Zero Ed25519 Wallet Keys**: `wallet_pq.ak` requires **0** `extra_signatories` from the wallet itself.
 
+### Conway Staking & Auto-Compounding Rewards
+
+- Because the Vault address uses the parameterized `wallet_pq` script hash as its **staking credential**, Vault funds participate directly in Cardano staking and governance while remaining guarded by WOTS+.
+- **`publish` delegation handler**: Verifies that `Script(own_hash)` is executing inside `tx.withdrawals` rather than running a second WOTS+ verification. Delegating to an SPO and setting a Conway DRep vote delegation (`AlwaysAbstain` by default) executes with **1 WOTS+ signature** for `0.600729 tADA`.
+- **`withdraw` handler (`amount >= 0`)**: Claiming staking rewards via `claimRewards` withdraws the accumulated balance directly into the Vault in the same WOTS+-authenticated state transition.
+
+### Web dApp Security & Custody Model (`web/`)
+
+- **Client-Side WebCrypto Keystore** ([`web/src/lib/keystore.ts`](./web/src/lib/keystore.ts)): Encrypts the 24-word WOTS+ seed in `localStorage` using `AES-256-GCM` with `PBKDF2` (`310,000` iterations). The unlocked seed phrase lives exclusively in React memory and is never persisted in plaintext.
+- **Encrypted Backup Export / Import**: Supports `Export JSON` and `Import JSON`; `parseImportedVaultJson` explicitly rejects backups containing plaintext seed fields (`mnemonic`, `seed`, `plaintextSeed`) and validates the `EncryptedSeedPayload` + Vault config.
+- **Pending Nonce Collision Lock (`PendingNonceLock`)**: Because WOTS+ is a one-time signature scheme, signing two transactions at the same `nonce` compromises key security. Submitting any PQ transaction persists a `PendingNonceLock` and blocks further signing while polling Preprod every 5 seconds until the on-chain `nonce` increments (with an explicit `Force Unlock (if expired)` escape hatch if a tx expires).
+- **CIP-30 Collateral & Network Guardrails** ([`web/src/lib/cardano.ts`](./web/src/lib/cardano.ts)): `checkCip30Collateral` verifies `>= 5 tADA` Plutus collateral and matching Preprod network before signing, while `formatWalletError` translates `BadInputsUTxO` / `All inputs are spent`, CIP-30 declines, and Blockfrost errors cleanly.
+
 ---
 
 ## Project Structure
 
 ```
 cardano-prerot-scw/
+├── LICENSE                         # Apache License 2.0
+├── CONTRIBUTING.md                 # Developer pipeline, invariants & PR checklist
+├── README.md                       # Architecture, setup, E2E suites & benchmarks
 ├── onchain/
 │   ├── aiken.toml                  # Aiken v1.1.23, Plutus V3, stdlib v3.1.0
 │   ├── plutus.json                 # Generated CIP-57 blueprint
@@ -127,11 +144,123 @@ cardano-prerot-scw/
 │       ├── e2e-preprod-pq-hardened.ts # Phase 4: hardened WOTS+ (TTL + tight ExUnits + PqClose)
 │       └── e2e-preprod-pq-staking.ts  # Phase 4: 1-tx initVault + SPO & Conway DRep delegation
 └── web/                            # Safe-style Cardano PQ Vault dApp (Vite + React + CIP-30)
+    ├── .env.example                # Optional default VITE_BLOCKFROST_API_KEY
     ├── vite.config.ts              # Vite + Tailwind v4 + WebCrypto/WASM/lodash-es config
     └── src/
-        ├── lib/keystore.ts         # Client-side 24-word WOTS+ seed & AES-256-GCM localStorage
-        ├── lib/cardano.ts          # CIP-30 wallet adapter, Blockfrost Preprod & staking queries
-        └── components/             # VaultDashboard, SendRotatePanel, StakingPanel, CreateRecoverClosePanel
+        ├── App.tsx                 # Main state machine, pendingNonceLock polling & JSON import/export
+        ├── lib/
+        │   ├── keystore.ts         # Client-side 24-word WOTS+ seed, AES-256-GCM & PendingNonceLock
+        │   └── cardano.ts          # CIP-30 collateral precheck, Blockfrost Preprod & error formatting
+        └── components/
+            ├── Header.tsx          # Network indicator, CIP-30 wallet & Blockfrost settings trigger
+            ├── VaultDashboard.tsx  # Live balance, UTxOs, on-chain nonce & Thread NFT status
+            ├── SendRotatePanel.tsx # WOTS+ spend & key rotation with PendingNonceLock
+            ├── StakingPanel.tsx    # Conway SPO pool selector, AlwaysAbstain DRep & reward claiming
+            └── CreateRecoverClosePanel.tsx # 1-tx Vault creation, zero-state seed recovery & PqClose
+```
+
+---
+
+## Developer Setup (Quickstart)
+
+### Prerequisites
+
+- **Aiken**: `v1.1.23` (`aiken --version`)
+- **Node.js**: `>= 20` (tested with `v24.14.1`)
+- **pnpm**: `>= 9` (tested with `v10.30.1`)
+- **Blockfrost Preprod API key** (only required for live Preprod E2E scripts and live dApp syncing; all unit & Scalus VM tests run completely offline)
+- **Preprod CIP-30 Browser Wallet** (Eternl, Lace, or Vespr funded with Preprod tADA and `>= 5 tADA` collateral set) for interactive `web/` transactions
+
+### 1. On-Chain Validators (`onchain/`)
+
+```bash
+cd onchain
+aiken check   # Runs 38 Plutus V3 property/unit tests
+aiken build   # Emits onchain/plutus.json (CIP-57 blueprint)
+```
+
+### 2. Off-Chain SDK (`offchain/`)
+
+```bash
+cd offchain
+pnpm install
+pnpm run sync:blueprint # Syncs onchain/plutus.json -> src/bundled-blueprint.ts
+pnpm run typecheck
+pnpm run build
+pnpm test               # Runs 21 Vitest + local Scalus Plutus V3 tests
+```
+
+> **Important:** Whenever you change any validator under `onchain/`, always run `aiken build` followed by `pnpm run sync:blueprint` in `offchain/` so both Node and browser (`@cardano-prerot/scw-offchain/browser`) entrypoints pick up the updated `BUNDLED_BLUEPRINT`.
+
+### 3. Safe-Style Web dApp (`web/`)
+
+```bash
+cd web
+pnpm install
+cp .env.example .env    # Optional: set VITE_BLOCKFROST_API_KEY (or configure in UI Settings)
+pnpm run dev            # Starts Vite at http://localhost:5173
+```
+
+Without entering a wallet seed, you can inspect the pre-configured **Demo Preprod PQ Vault** on-chain (`nftPolicyId: 910fdb30...`, `addr_test1xpklsdl600...`) or recover any deployed Vault by its 24-word seed phrase and Thread NFT Policy ID.
+
+To verify the production frontend bundle locally:
+
+```bash
+cd web
+pnpm run typecheck && pnpm run build
+```
+
+### Environment Variables Reference
+
+#### `offchain/.env` (copy from [`offchain/.env.example`](./offchain/.env.example))
+
+| Variable | Required For | Description |
+| --- | --- | --- |
+| `BLOCKFROST_API_KEY` | Preprod scripts | Blockfrost Preprod project ID (`preprod...`) |
+| `WALLET_MNEMONIC` | Preprod scripts | 24-word BIP39 mnemonic (account `0` funds fees/collateral; hardened account branches `1'`–`4'` derive SCW keys) |
+| `RECIPIENT_ADDRESS` | Optional (`preprod:e2e`) | External Preprod recipient address for `spendAndRotate`; defaults to the funding wallet address |
+| `E2E_CYCLES` | Optional (`preprod:e2e`) | Number of sequential `spendAndRotate` cycles (default: `5`) |
+| `WALLET_CONFIG_PATH` | Optional (`preprod:deploy-ref`) | Path to an existing SCW config file (default: `./wallet-config.json`) |
+
+#### `web/.env` (copy from [`web/.env.example`](./web/.env.example))
+
+| Variable | Required For | Description |
+| --- | --- | --- |
+| `VITE_BLOCKFROST_API_KEY` | Optional | Default Preprod Blockfrost key preloaded by Vite (users can override or enter one at runtime in Settings) |
+
+---
+
+## SDK Usage Examples
+
+### Private SPO Mempool & Zero-Leak Evaluation (`offchain/src/private-submitter.ts`)
+
+```ts
+import {
+  PreRotWallet,
+  PrivateRelaySubmitter,
+} from "@cardano-prerot/scw-offchain";
+
+const submitter = new PrivateRelaySubmitter({
+  endpoints: [
+    "https://spo-relay-1.example/api/submit/tx",
+    "https://spo-relay-2.example/api/submit/tx",
+  ],
+  protocol: "cardano-submit-api", // or "ogmios"
+  tls: { ca, cert, key },         // optional mTLS
+});
+
+const wallet = new PreRotWallet(keyManager, config, {
+  fetcher: provider,
+  submitter,
+  useLocalEvaluator: true, // Runs Scalus locally; never leaks tx bodies to Blockfrost
+  network: "preprod",
+  fundingWallet,
+  submit: true,
+});
+
+await wallet.spendAndRotate(outputs, {
+  invalidHereafter: currentSlot + 900, // ~15-min bounded TTL for SPO inclusion
+});
 ```
 
 ### Browser / CIP-30 SDK (`@cardano-prerot/scw-offchain/browser`)
@@ -175,48 +304,49 @@ await pqWallet.claimRewards(undefined, { invalidHereafter: tip + 600 }); // auto
 
 ---
 
-## Build & Test
+## Testing & Live Preprod E2E Guide
 
-### On-Chain (Aiken / Plutus V3)
+### Offline Unit & Local Plutus V3 VM Suites (`0 tADA`)
 
-```bash
-cd onchain
-aiken check
-aiken build
-```
-
-### Off-Chain (TypeScript + Mesh SDK + Scalus)
+Run the complete local verification suite with no network dependency:
 
 ```bash
-cd offchain
-pnpm install
-pnpm run sync:blueprint
-pnpm run typecheck
-pnpm run build
-pnpm test # 21/21 Vitest + Scalus Plutus V3 tests
+# 1. Aiken validator tests (38/38 checks, 0 warnings)
+cd onchain && aiken check
+
+# 2. TypeScript SDK + Scalus Plutus V3 evaluator tests (6 test files, 21/21 tests)
+cd ../offchain && pnpm run typecheck && pnpm run build && pnpm test
+
+# 3. Web dApp TypeScript + Vite build
+cd ../web && pnpm run typecheck && pnpm run build
 ```
 
-### Safe-Style Web dApp (`web/`, CIP-30 + Preprod)
+What each suite verifies:
+- **`onchain/` (`38` Aiken checks)**: `thread_nft` (7), `wallet` (22), `wallet_pq` (8, including TTL/withdrawal/certificate tamper rejection), `ref_lock` (1).
+- **`offchain/` (`21` Vitest + Scalus tests)**: `crypto.test.ts` (Blake2b-256 golden match & HD derivation), `datum.test.ts` (CBOR round-trips), `blueprint.test.ts` (parameterized hashes & addresses), `wallet.test.ts` (v1 Scalus VM eval), `private-submitter.test.ts` (failover, TTL, zero-leak eval), `wots.test.ts` (WOTS+ tamper checks, 1-tx `initVault`, Conway delegation, and `claimRewards` with simulated `amount > 0` in Scalus).
 
-```bash
-cd web
-pnpm install
-pnpm run dev # http://localhost:5173
-```
+### Live Cardano Preprod E2E Suites
 
-### Live Preprod E2E Suites
+Before running any Preprod script:
+1. Configure `offchain/.env` from [`offchain/.env.example`](./offchain/.env.example) using a **dedicated testnet mnemonic**.
+2. Fund account `0` with ~`30–50 tADA` via the Cardano Preprod Faucet.
 
-```bash
-cd offchain
-cp .env.example .env
-# Configure BLOCKFROST_API_KEY and funded WALLET_MNEMONIC in offchain/.env
+| Command (run in `offchain/`) | Scope & Lifecycle Tested | Cleanup / State |
+| --- | --- | --- |
+| `pnpm run preprod:deploy-ref` | Deploys Reference Script to `ref_lock` for an existing SCW config | Persistent ref UTxO |
+| `pnpm run preprod:e2e` | Phase 1–3: `initWallet`, `ref_lock`, `5x spendAndRotate`, `rotateOnly`, zero-state recovery | Writes local `wallet-config.json` |
+| `pnpm run preprod:e2e-batch-close` | Phase 3: mint `1000 PREROT_TEST`, 8-UTxO batch `spendAndRotate`, full `closeWallet()` | Burns Thread NFT & sweeps tADA back |
+| `pnpm run preprod:e2e-pq` | Phase 4: `wallet_pq` setup, atomic `Migrate` (`v1 -> v2`), 2x live WOTS+ spends, recovery | Writes local `wallet-pq-config.json` |
+| `pnpm run preprod:e2e-pq-hardened` | Phase 4: hardened WOTS+ with `invalidHereafter` TTL, tightened `ExUnits` & `PqClose` | Burns Thread NFT & sweeps tADA back |
+| `pnpm run preprod:e2e-pq-staking` | Phase 4: 1-tx `initVault`, live SPO + `AlwaysAbstain` DRep delegation, `PqClose` | Verifies pool/DRep on Blockfrost & sweeps back |
 
-pnpm run preprod:e2e             # Phase 1-3: initWallet, ref_lock, 5x spendAndRotate, rotateOnly, recovery
-pnpm run preprod:e2e-batch-close # Phase 3: 1000 PREROT_TEST + 8-UTxO batch spend + full Close
-pnpm run preprod:e2e-pq          # Phase 4: wallet_pq setup, atomic Migrate, 2x live WOTS+ spends, recovery
-pnpm run preprod:e2e-pq-hardened # Phase 4: hardened WOTS+ with invalidHereafter TTL, tight ExUnits & PqClose
-pnpm run preprod:e2e-pq-staking  # Phase 4: 1-tx initVault, SPO + AlwaysAbstain DRep delegation, PqClose
-```
+### Web dApp QA Checklist
+
+When modifying components under `web/`, validate the following flows on `http://localhost:5173` against Preprod using a **disposable** Vault seed:
+1. **Demo Vault Sync**: Confirm live Vault balance, `State UTxO` (`Nonce`), `Thread NFT` policy, and stake address sync cleanly with zero uncaught console errors.
+2. **Zero-State Seed Recovery**: Clear browser storage, enter a disposable 24-word seed + `nftPolicyId`, and confirm inline recovery banner (`no alert()`), synced `nonce`, UTxOs, SPO `pool_id`, and `drep_id`.
+3. **Seed Custody & Export/Import**: Verify `Export JSON` produces an encrypted keystore payload (`AES-256-GCM` / `PBKDF2 310,000` iterations), zero seed words appear in the DOM, and `Import JSON` rejects plaintext mnemonic fields.
+4. **Passphrase, Collateral & Nonce Lock Guardrails**: Confirm wrong passphrase error handling, `>= 5 tADA` CIP-30 collateral guardrail before submitting, and `PendingNonceLock` preventing duplicate WOTS+ signatures on the same `nonce`.
 
 ---
 
@@ -265,3 +395,36 @@ pnpm run preprod:e2e-pq-staking  # Phase 4: 1-tx initVault, SPO + AlwaysAbstain 
 | **v2 WOTS+ `initVault` (1-Tx Deploy)** | `1` mint + `1` cert + RefScript output | `7,808 B` | `0.503008` | Full PQ Vault + stake reg + RefScript in 1 tx |
 | **v2 WOTS+ `delegateStake` (SPO + DRep)** | `2` spend (`42,846 mem`) + `2` cert (`30,479 mem`) + `1` reward (`3,032,009 mem`) | `3,085 B` | `0.600729` | Active SPO `pool1wn6a6f23...` + `drep_always_abstain` verified in Blockfrost |
 | **v2 WOTS+ Hardened `PqClose` (TTL)** | `2` spend + `1` mint (`32,233 mem`) + `1` reward (`2,712,180 mem / 888.65M cpu`) | `3,244 B` | `0.578257` | Thread NFT burned, `0` holders, full Vault sweep |
+
+---
+
+## Roadmap & Ideas for Contributors
+
+- **UI Private Relay Toggle**: Expose `PrivateRelaySubmitter` inside `web/` so users can switch between public mempool and trusted SPO mTLS relays.
+- **Passkey / WebAuthn PRF Keystore**: Wrap the client-side `AES-256-GCM` WOTS+ seed key using WebAuthn PRF hardware-backed keys alongside passphrase encryption.
+- **Stateful XMSS / Merkle Trees & Stateless PQC**: Evaluate Merkle-authenticated WOTS+ batch commitments or stateless `SLH-DSA` / future Cardano Plutus builtins to remove strict sequential nonce locking where needed.
+- **Multi-Sig PQ Quorums**: Extend `PqWalletDatum` and `wallet_pq.ak` to support M-of-N post-quantum threshold policies.
+- **CIP Standardization**: Draft a Cardano Improvement Proposal (CIP) for standardized post-quantum SCW state datums, `compute_tx_sig_hash`, and wallet discovery.
+- **Independent Security Audit**: Formal third-party review of Aiken validators, CBOR canonicalization parity, and key-derivation code prior to any Mainnet deployment.
+
+---
+
+## Security Disclaimer
+
+> **WARNING:** `cardano-prerot-scw` is an **unaudited research and reference implementation** built and tested on **Cardano Preprod**. Do **not** deploy it on Cardano Mainnet or lock real funds without an independent smart-contract and cryptographic audit. Furthermore, WOTS+ is a **one-time signature scheme**: reusing a `(nftPolicyId, nonce)` signature across two different transactions permanently weakens or reveals the underlying one-time chains.
+
+---
+
+## Contributing & Contributors
+
+Contributions, issue reports, and cryptographic reviews are welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a pull request.
+
+| Contributor | Role |
+| --- | --- |
+| **J Caso** (`@jimcase`) | Creator, Plutus V3 Contracts, TypeScript SDK & PQ Vault dApp |
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](./LICENSE) for the full text.
