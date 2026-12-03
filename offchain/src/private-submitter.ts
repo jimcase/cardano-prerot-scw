@@ -14,7 +14,7 @@ export interface PrivateRelayTlsOptions {
 }
 
 export interface PrivateRelaySubmitterConfig {
-  /** Ordered list of private SPO / consortium relay endpoints (never falls back to public mempool). */
+  /** Ordered list of trusted SPO / consortium relay endpoints (never falls back to third-party public APIs). */
   endpoints: string[];
   protocol?: PrivateRelayProtocol;
   headers?: Record<string, string>;
@@ -23,12 +23,14 @@ export interface PrivateRelaySubmitterConfig {
 }
 
 /**
- * Direct-to-SPO private mempool submitter (`ISubmitter`).
+ * Direct-to-SPO trusted submission path (`ISubmitter`).
  *
- * Submits signed transactions directly to private SPO / consortium relays via
- * `cardano-submit-api` (`application/cbor`) or Ogmios (`submitTransaction` JSON-RPC)
- * over HTTP/HTTPS (with optional mTLS client certificates), failing over strictly
- * within the configured private endpoints.
+ * Evaluates offline with Scalus and submits signed transactions directly to
+ * trusted SPO / consortium relays via `cardano-submit-api` (`application/cbor`)
+ * or Ogmios (`submitTransaction` JSON-RPC) over HTTP/HTTPS (with optional mTLS),
+ * failing over strictly within the configured endpoints. This minimizes early tx
+ * body exposure relative to third-party public APIs before standard relays
+ * propagate transactions via Ouroboros `TxSubmission` (unless isolated).
  */
 export class PrivateRelaySubmitter implements ISubmitter {
   private readonly endpoints: string[];

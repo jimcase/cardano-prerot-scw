@@ -1,6 +1,6 @@
 # cardano-prerot-scw
 
-**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO private mempool submission (`PrivateRelaySubmitter`), single-sig **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`), **On-Chain M-of-N Post-Quantum Multisig (`wallet_multisig_pq.ak`, `2-of-3` / `3-of-5`)** with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), a hardened backend proxy (`server/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
+**Post-Quantum & Pre-Rotated Smart Contract Wallet (SCW) for Cardano** — featuring hash-committed key pre-rotation (`wallet.ak`), direct-to-SPO trusted submission paths (`PrivateRelaySubmitter`), single-sig **Blake2b-256 WOTS+ Post-Quantum validator** (`wallet_pq.ak`), **On-Chain M-of-N Post-Quantum Multisig (`wallet_multisig_pq.ak`, `2-of-3` / `3-of-5`)** with Conway SPO/DRep staking, a TypeScript SDK (`offchain/`), a hardened backend proxy (`server/`), and a Safe-style React/CIP-30 Vault dApp (`web/`).
 
 **Stack:** Aiken `v1.1.23` (Plutus V3) · TypeScript / Mesh SDK `v1.9.2` · Scalus Local Plutus V3 VM · React `19` / Vite `6` · Node Proxy (`server/`)  
 **License:** [`Apache-2.0`](./LICENSE) · **Status:** Preprod Verified · Unaudited Research / Reference Implementation
@@ -24,7 +24,7 @@
   - [4. Hardened Backend Proxy (`server/`)](#4-hardened-backend-proxy-server)
   - [Environment Variables Reference](#environment-variables-reference)
 - [SDK Usage Examples](#sdk-usage-examples)
-  - [Private SPO Mempool & Zero-Leak Evaluation](#private-spo-mempool--zero-leak-evaluation-offchainsrcprivate-submitterts)
+  - [Direct Trusted SPO Submission & Zero-Leak Evaluation](#direct-trusted-spo-submission--zero-leak-evaluation-offchainsrcprivate-submitterts)
   - [Browser / CIP-30 PQ Vault & Staking](#browser--cip-30-sdk-cardano-prerotscw-offchainbrowser)
 - [Testing & Live Preprod E2E Guide](#testing--live-preprod-e2e-guide)
   - [Offline Unit & Local Plutus V3 VM Suites](#offline-unit--local-plutus-v3-vm-suites-0-tada)
@@ -43,7 +43,7 @@
 | Tier | Component | Threat Mitigated | Trust / Tradeoff |
 | --- | --- | --- | --- |
 | **1. Public Pre-Rotation (`wallet.ak`)** | Thread NFT + `blake2b_256(vkh)` + `withdraw-zero` | Keys at rest are never exposed on-chain; each spend enforces forward rotation (`nonce + 1`) | ~20s public mempool window during spend |
-| **2. Private SPO Mempool (`PrivateRelaySubmitter`)** | Direct CBOR/Ogmios submission + local Scalus eval + `invalidHereafter` TTL | Eliminates public ~20s mempool exposure without L1 changes | Relies on chosen SPO/conortium relay; latency scales with SPO stake |
+| **2. Trusted SPO Submission Path (`PrivateRelaySubmitter`)** | Direct CBOR/Ogmios submission + local Scalus eval + `invalidHereafter` TTL | Minimizes early tx body exposure by evaluating locally via Scalus and submitting directly to trusted SPO relays instead of third-party APIs; note that standard relays still propagate txs via Ouroboros `TxSubmission` unless the SPO operates an isolated non-gossiping producer mempool | Relies on chosen SPO/conortium relay; standard peer gossip propagation still applies during block inclusion |
 | **3. Post-Quantum On-Chain (`wallet_pq.ak` & `wallet_multisig_pq.ak`)** | WOTS+ over Blake2b-256 (`n=32, w=16`, 67 chains) + hardened `compute_tx_sig_hash` + `O(N)` selective M-of-N quorums | Eliminates Ed25519 completely & prevents TTL/withdrawal/certificate malleability (immune to mempool & short-reorg quantum attacks) | 2,144-byte sig per signer (`0.58–0.62 tADA` single-sig; `0.98 tADA` for `2-of-3` multisig on Preprod) |
 
 ---
@@ -152,7 +152,7 @@ cardano-prerot-scw/
 │   │   ├── datum.test.ts           # Datum/redeemer serialization round-trips
 │   │   ├── blueprint.test.ts       # Script hashes vs plutus.json & address formats
 │   │   ├── wallet.test.ts          # v1 Scalus evaluation (init, rotate, ref script, close, migrate)
-│   │   ├── private-submitter.test.ts # Private SPO HTTP/Ogmios failover, TTL, local eval
+│   │   ├── private-submitter.test.ts # Trusted SPO HTTP/Ogmios failover, TTL, local eval
 │   │   ├── wots.test.ts            # WOTS+ tamper tests, initVault & v2 Scalus VM evaluation
 │   │   └── multisig.test.ts        # 2-of-3 & 3-of-5 Scalus tests, .pqtx coordinator, recovery & v2->v3 migrate
 │   └── scripts/
@@ -166,7 +166,7 @@ cardano-prerot-scw/
 │       └── e2e-preprod-multisig.ts    # Phase B: live Preprod 2-of-3 Multisig, cross-rotation, recovery & close
 ├── server/                         # Hardened API proxy & static asset server (optional)
 │   ├── package.json                # Node HTTP/HTTPS proxy + Vitest suite
-│   ├── .env.example                # Proxy, rate-limit, CORS/CSP & Private SPO Relay config
+│   ├── .env.example                # Proxy, rate-limit, CORS/CSP & Trusted SPO Relay config
 │   ├── src/
 │   │   ├── security-headers.ts     # Strict CSP, X-Frame-Options, Referrer-Policy, Permissions-Policy
 │   │   ├── server.ts               # Allowlisted /api/blockfrost, /api/koios, /api/relay/submit & static dist
@@ -182,7 +182,7 @@ cardano-prerot-scw/
         ├── App.tsx                 # Main state machine, backend auto-detect, pendingNonceLock & JSON import/export
         ├── lib/
         │   ├── keystore.ts         # Client-side 24-word WOTS+ seed, AES-256-GCM & PendingNonceLock
-        │   ├── providers.ts        # Configurable Blockfrost/Koios/Proxy/Maestro + Private Relay submitter
+        │   ├── providers.ts        # Configurable Blockfrost/Koios/Proxy/Maestro + Trusted Relay submitter
         │   └── cardano.ts          # CIP-30 collateral precheck, Vault inspection & error formatting
         └── components/
             ├── Header.tsx          # Network indicator, CIP-30 wallet & multi-provider Settings modal
@@ -281,7 +281,7 @@ pnpm start              # Serves web/dist with strict headers + /api/blockfrost,
 | --- | --- | --- |
 | `BLOCKFROST_API_KEY` | Optional (`/api/blockfrost/*`) | Server-side Blockfrost key (never exposed to browser) |
 | `KOIOS_BASE_URL` / `KOIOS_TOKEN` | Optional (`/api/koios/*`) | Koios Preprod reverse proxy URL (defaults to `https://preprod.koios.rest/api/v1`) and optional Bearer token |
-| `PRIVATE_RELAY_ENDPOINTS` | Optional (`/api/relay/submit`) | Comma-separated private SPO `cardano-submit-api` or Ogmios URLs (with optional mTLS certs) |
+| `PRIVATE_RELAY_ENDPOINTS` | Optional (`/api/relay/submit`) | Comma-separated trusted SPO `cardano-submit-api` or Ogmios URLs (with optional mTLS certs) |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` | Rate limiting | Sliding-window per-IP request quota (defaults `120` req / `60000` ms) |
 | `SERVE_STATIC` / `STATIC_DIR` | Static hosting | Serves `../web/dist` with strict CSP + security headers (`true` by default) |
 
@@ -289,7 +289,9 @@ pnpm start              # Serves web/dist with strict headers + /api/blockfrost,
 
 ## SDK Usage Examples
 
-### Private SPO Mempool & Zero-Leak Evaluation (`offchain/src/private-submitter.ts`)
+### Direct Trusted SPO Submission & Zero-Leak Evaluation (`offchain/src/private-submitter.ts`)
+
+> **Network propagation note:** Standard `cardano-submit-api` and Ogmios relays receive the transaction into their local mempool and then broadcast it to peers via Ouroboros `TxSubmission`. Using a trusted submission path limits **early** transaction body exposure to your chosen SPO relay instead of third-party public APIs (like Blockfrost or Koios); eliminating mempool exposure during propagation altogether requires either an isolated non-gossiping block producer or Tier 3 on-chain **WOTS+** (`wallet_pq.ak` / `wallet_multisig_pq.ak`).
 
 ```ts
 import {

@@ -107,9 +107,9 @@ const SUBMISSION_OPTIONS: Array<{
   },
   {
     mode: "backend-relay",
-    title: "Private SPO Relay (Backend Proxy)",
+    title: "Trusted SPO Relay (Backend Proxy)",
     subtitle:
-      "Submits via /api/relay/submit using server-side PrivateRelaySubmitter (SPO HTTP/mTLS/Ogmios) without mempool leaks.",
+      "Submits via /api/relay/submit using server-side PrivateRelaySubmitter (SPO HTTP/mTLS/Ogmios), minimizing early third-party API exposure.",
   },
   {
     mode: "custom-submit-api",
@@ -381,7 +381,7 @@ export function Header({
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <Globe className="h-4 w-4 text-cyan-400" />
-                Network Provider &amp; Private Relay Settings
+                Network Provider &amp; Trusted Relay Settings
               </div>
               <button
                 type="button"

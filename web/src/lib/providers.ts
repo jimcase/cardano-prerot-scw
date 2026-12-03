@@ -244,7 +244,7 @@ export function getSubmissionModeSummary(config: ProviderConfig): string {
     case "provider":
       return getProviderSummary(config);
     case "backend-relay":
-      return "Private SPO Relay";
+      return "Trusted SPO Relay";
     case "custom-submit-api":
       return config.customSubmitProtocol === "ogmios"
         ? "Custom Ogmios"
