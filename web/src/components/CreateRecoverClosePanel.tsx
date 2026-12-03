@@ -17,6 +17,8 @@ import {
 import {
   createPreprodProvider,
   fetchPreprodTipSlot,
+  formatWalletError,
+  type CollateralStatus,
   type LiveVaultSnapshot,
 } from "../lib/cardano";
 import {
@@ -25,22 +27,34 @@ import {
   generateWotsMnemonic,
   isValidMnemonic,
   normalizeMnemonic,
+  type PendingNonceLock,
   type StoredVaultRecord,
 } from "../lib/keystore";
 
 interface CreateRecoverClosePanelProps {
   activeVault: StoredVaultRecord;
   snapshot: LiveVaultSnapshot | null;
+  pendingLock: PendingNonceLock | null;
+  collateralStatus: CollateralStatus | null;
   blockfrostKey: string;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
-  onVaultCreatedOrRecovered: (record: StoredVaultRecord) => void;
-  onTxSubmitted: (txHash: string, message: string) => void;
+  onVaultCreatedOrRecovered: (
+    record: StoredVaultRecord,
+    statusMessage?: string
+  ) => void;
+  onTxSubmitted: (
+    txHash: string,
+    message: string,
+    lockInfo?: { lockedNonce: number; invalidHereafter?: number }
+  ) => void;
 }
 
 export function CreateRecoverClosePanel({
   activeVault,
   snapshot,
+  pendingLock,
+  collateralStatus,
   blockfrostKey,
   cip30Wallet,
   cip30Address,
@@ -153,7 +167,7 @@ export function CreateRecoverClosePanel({
       );
       setCreatePassphrase("");
     } catch (err) {
-      setCreateErr(err instanceof Error ? err.message : String(err));
+      setCreateErr(formatWalletError(err));
     } finally {
       setCreating(false);
     }
@@ -200,15 +214,15 @@ export function CreateRecoverClosePanel({
         config: cfg,
         encryptedSeed,
       };
-      onVaultCreatedOrRecovered(record);
+      onVaultCreatedOrRecovered(
+        record,
+        `Recovered PQ Vault cleanly at on-chain nonce #${recovery.recoveredKey.nonce}!`
+      );
       setRecoverErr(null);
       setRecoverMnemonic("");
       setRecoverPassphrase("");
-      alert(
-        `Recovered PQ Vault cleanly at on-chain nonce #${recovery.recoveredKey.nonce}!`
-      );
     } catch (err) {
-      setRecoverErr(err instanceof Error ? err.message : String(err));
+      setRecoverErr(formatWalletError(err));
     } finally {
       setRecovering(false);
     }
@@ -216,8 +230,18 @@ export function CreateRecoverClosePanel({
 
   const handleCloseVault = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingLock) {
+      setCloseErr(
+        `Nonce #${pendingLock.lockedNonce} is locked awaiting confirmation of tx ${pendingLock.txHash.slice(0, 12)}...`
+      );
+      return;
+    }
     if (!cip30Wallet) {
-      setCloseErr("Connect a CIP-30 wallet for collateral.");
+      setCloseErr("Connect a CIP-30 wallet for >= 5 tADA Plutus collateral.");
+      return;
+    }
+    if (collateralStatus && !collateralStatus.ok) {
+      setCloseErr(collateralStatus.message);
       return;
     }
     if (!blockfrostKey) {
@@ -263,15 +287,18 @@ export function CreateRecoverClosePanel({
         submit: true,
       });
 
+      const invalidHereafter = tipSlot + 600;
       const res = await pqWallet.closeWallet(dest, nftScript, {
-        invalidHereafter: tipSlot + 600,
+        invalidHereafter,
       });
+      const usedNonce = snapshot?.datum.nonce ?? 0;
       onTxSubmitted(
         res.txHash!,
-        "PQ Vault closed: Thread NFT burned & full balance swept"
+        "PQ Vault closed: Thread NFT burned & full balance swept",
+        { lockedNonce: usedNonce, invalidHereafter }
       );
     } catch (err) {
-      setCloseErr(err instanceof Error ? err.message : String(err));
+      setCloseErr(formatWalletError(err));
     } finally {
       setClosing(false);
     }
@@ -655,11 +682,15 @@ export function CreateRecoverClosePanel({
 
           <button
             type="submit"
-            disabled={closing}
+            disabled={closing || Boolean(pendingLock)}
             className="inline-flex items-center gap-2 rounded-xl bg-rose-500 px-4 py-2.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
           >
             <Flame className="h-4 w-4" />
-            {closing ? "Burning NFT & Sweeping..." : "Execute PqClose"}
+            {pendingLock
+              ? `Nonce #${pendingLock.lockedNonce} Locked`
+              : closing
+                ? "Burning NFT & Sweeping..."
+                : "Execute PqClose"}
           </button>
         </form>
       )}

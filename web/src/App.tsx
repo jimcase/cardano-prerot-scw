@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserWallet } from "@meshsdk/core";
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
   Landmark,
   LayoutDashboard,
+  Lock,
   PlusSquare,
   Send,
   Trash2,
+  Unlock,
+  Upload,
   X,
 } from "lucide-react";
 import { Header } from "./components/Header";
@@ -19,21 +23,29 @@ import { CreateRecoverClosePanel } from "./components/CreateRecoverClosePanel";
 import {
   DEMO_PREPROD_VAULT_RECORD,
   cardanoscanTxUrl,
+  checkCip30Collateral,
   createPreprodProvider,
   fetchVaultStakingInfo,
+  formatWalletError,
   inspectVaultOnChain,
   shortenHash,
+  type CollateralStatus,
   type LiveStakingInfo,
   type LiveVaultSnapshot,
 } from "./lib/cardano";
 import {
+  clearPendingLock,
   getActiveVaultId,
   loadBlockfrostApiKey,
+  loadPendingLock,
   loadVaultRecords,
+  parseImportedVaultJson,
   removeVaultRecord,
   saveBlockfrostApiKey,
+  savePendingLock,
   setActiveVaultId,
   upsertVaultRecord,
+  type PendingNonceLock,
   type StoredVaultRecord,
 } from "./lib/keystore";
 
@@ -55,15 +67,21 @@ export function App() {
   const [cip30WalletName, setCip30WalletName] = useState("");
   const [cip30Address, setCip30Address] = useState("");
   const [cip30NetworkId, setCip30NetworkId] = useState<number | null>(null);
+  const [collateralStatus, setCollateralStatus] =
+    useState<CollateralStatus | null>(null);
 
   const [snapshot, setSnapshot] = useState<LiveVaultSnapshot | null>(null);
   const [stakingInfo, setStakingInfo] = useState<LiveStakingInfo | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [snapshotErr, setSnapshotErr] = useState<string | null>(null);
+  const [pendingLock, setPendingLock] = useState<PendingNonceLock | null>(null);
   const [txBanner, setTxBanner] = useState<{
-    txHash: string;
+    txHash?: string;
     message: string;
+    kind?: "success" | "error";
   } | null>(null);
+
+  const importFileRef = useRef<HTMLInputElement | null>(null);
 
   const allSelectableVaults = useMemo(
     () => [...vaults, DEMO_PREPROD_VAULT_RECORD],
@@ -78,6 +96,10 @@ export function App() {
     );
   }, [allSelectableVaults, activeId]);
 
+  useEffect(() => {
+    setPendingLock(loadPendingLock(activeVault.config.nftPolicyId));
+  }, [activeVault.config.nftPolicyId]);
+
   const handleSaveBlockfrostKey = (key: string) => {
     saveBlockfrostApiKey(key);
     setBlockfrostKey(key.trim());
@@ -87,10 +109,12 @@ export function App() {
     const enabled = await BrowserWallet.enable(walletId);
     const addr = await enabled.getChangeAddress();
     const netId = await enabled.getNetworkId();
+    const colStatus = await checkCip30Collateral(enabled);
     setCip30Wallet(enabled);
     setCip30WalletName(walletId);
     setCip30Address(addr);
     setCip30NetworkId(netId);
+    setCollateralStatus(colStatus);
   };
 
   const handleDisconnectWallet = () => {
@@ -98,6 +122,7 @@ export function App() {
     setCip30WalletName("");
     setCip30Address("");
     setCip30NetworkId(null);
+    setCollateralStatus(null);
   };
 
   const refreshVaultState = useCallback(async () => {
@@ -117,10 +142,16 @@ export function App() {
       ]);
       setSnapshot(data);
       setStakingInfo(staking);
+
+      const lock = loadPendingLock(activeVault.config.nftPolicyId);
+      if (lock && data.datum.nonce > lock.lockedNonce) {
+        clearPendingLock(activeVault.config.nftPolicyId);
+        setPendingLock(null);
+      }
     } catch (err) {
       setSnapshot(null);
       setStakingInfo(null);
-      setSnapshotErr(err instanceof Error ? err.message : String(err));
+      setSnapshotErr(formatWalletError(err));
     } finally {
       setLoadingSnapshot(false);
     }
@@ -130,19 +161,56 @@ export function App() {
     void refreshVaultState();
   }, [refreshVaultState]);
 
+  useEffect(() => {
+    if (!pendingLock || !blockfrostKey) return;
+    const timer = window.setInterval(() => {
+      void refreshVaultState();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [pendingLock, blockfrostKey, refreshVaultState]);
+
   const handleSelectVault = (id: string) => {
     setActiveId(id);
     setActiveVaultId(id);
   };
 
-  const handleVaultCreatedOrRecovered = (record: StoredVaultRecord) => {
+  const handleTxSubmitted = (
+    txHash: string,
+    message: string,
+    lockInfo?: { lockedNonce: number; invalidHereafter?: number }
+  ) => {
+    setTxBanner({ txHash, message, kind: "success" });
+    if (lockInfo) {
+      const lock: PendingNonceLock = {
+        nftPolicyId: activeVault.config.nftPolicyId,
+        lockedNonce: lockInfo.lockedNonce,
+        txHash,
+        invalidHereafter: lockInfo.invalidHereafter,
+        submittedAt: new Date().toISOString(),
+      };
+      savePendingLock(lock);
+      setPendingLock(lock);
+    }
+  };
+
+  const handleVaultCreatedOrRecovered = (
+    record: StoredVaultRecord,
+    statusMessage?: string
+  ) => {
     const next = upsertVaultRecord(record);
     setVaults(next);
     setActiveId(record.id);
     setActiveTab("overview");
+    if (statusMessage) {
+      setTxBanner({ message: statusMessage, kind: "success" });
+    }
   };
 
   const handleRemoveVault = (id: string) => {
+    const target = vaults.find((v) => v.id === id);
+    if (target) {
+      clearPendingLock(target.config.nftPolicyId);
+    }
     const next = removeVaultRecord(id);
     setVaults(next);
     if (activeId === id) {
@@ -163,6 +231,27 @@ export function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleImportVaultFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const record = parseImportedVaultJson(text);
+      handleVaultCreatedOrRecovered(
+        record,
+        `Imported encrypted Vault "${record.label}" cleanly`
+      );
+    } catch (err) {
+      setTxBanner({
+        message: formatWalletError(err),
+        kind: "error",
+      });
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <Header
@@ -177,31 +266,94 @@ export function App() {
       />
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6">
-        {/* Submitted Transaction Toast Banner */}
+        {/* Submitted Transaction / Status Toast Banner */}
         {txBanner && (
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          <div
+            className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-xs ${
+              txBanner.kind === "error"
+                ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+            }`}
+          >
             <div className="flex items-center gap-2.5">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+              {txBanner.kind === "error" ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+              )}
               <div>
                 <span className="font-medium">{txBanner.message}</span>
-                <span className="mx-2 text-emerald-500/60">·</span>
-                <a
-                  href={cardanoscanTxUrl(txBanner.txHash)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 font-mono text-emerald-300 underline decoration-emerald-500/50 hover:text-emerald-100"
-                >
-                  {shortenHash(txBanner.txHash, 10, 8)}
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                {txBanner.txHash && (
+                  <>
+                    <span className="mx-2 text-emerald-500/60">·</span>
+                    <a
+                      href={cardanoscanTxUrl(txBanner.txHash)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-emerald-300 underline decoration-emerald-500/50 hover:text-emerald-100"
+                    >
+                      {shortenHash(txBanner.txHash, 10, 8)}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </>
+                )}
               </div>
             </div>
             <button
               type="button"
               onClick={() => setTxBanner(null)}
-              className="rounded p-1 text-emerald-300 hover:bg-emerald-500/20"
+              className="rounded p-1 hover:bg-slate-800/40"
             >
               <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Collateral / Network Guardrail Banner */}
+        {cip30Wallet &&
+          ((cip30NetworkId !== null && cip30NetworkId !== 0) ||
+            (collateralStatus && !collateralStatus.ok)) && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                {cip30NetworkId !== null && cip30NetworkId !== 0
+                  ? "Connected CIP-30 wallet is not on Cardano Preprod (networkId 0). Switch your wallet to Preprod before signing."
+                  : collateralStatus?.message}
+              </span>
+            </div>
+          )}
+
+        {/* WOTS+ One-Time Pending Nonce Lock Banner */}
+        {pendingLock && (
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2.5">
+              <Lock className="h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <span className="font-semibold">
+                  WOTS+ Nonce #{pendingLock.lockedNonce} Pending Confirmation:
+                </span>{" "}
+                Submitting another tx at this nonce is blocked to protect WOTS+ one-time security. Auto-polling Preprod every 5s ({" "}
+                <a
+                  href={cardanoscanTxUrl(pendingLock.txHash)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono underline hover:text-amber-100"
+                >
+                  {shortenHash(pendingLock.txHash, 8, 6)}
+                </a>
+                ).
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearPendingLock(activeVault.config.nftPolicyId);
+                setPendingLock(null);
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-950/50 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-900/50"
+            >
+              <Unlock className="h-3 w-3" />
+              Force Unlock (if expired)
             </button>
           </div>
         )}
@@ -232,6 +384,23 @@ export function App() {
             >
               <Download className="h-3 w-3" />
               Export JSON
+            </button>
+
+            <input
+              ref={importFileRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleImportVaultFile(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => importFileRef.current?.click()}
+              title="Import encrypted Vault backup JSON"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-300 hover:border-slate-700"
+            >
+              <Upload className="h-3 w-3" />
+              Import JSON
             </button>
 
             {!activeVault.isDemo && (
@@ -318,11 +487,13 @@ export function App() {
           <SendRotatePanel
             vault={activeVault}
             snapshot={snapshot}
+            pendingLock={pendingLock}
+            collateralStatus={collateralStatus}
             blockfrostKey={blockfrostKey}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
-            onTxSubmitted={(txHash, message) => {
-              setTxBanner({ txHash, message });
+            onTxSubmitted={(txHash, message, lockInfo) => {
+              handleTxSubmitted(txHash, message, lockInfo);
               setActiveTab("overview");
             }}
           />
@@ -332,13 +503,14 @@ export function App() {
           <StakingPanel
             vault={activeVault}
             stakingInfo={stakingInfo}
+            currentNonce={snapshot?.datum.nonce ?? null}
+            pendingLock={pendingLock}
+            collateralStatus={collateralStatus}
             blockfrostKey={blockfrostKey}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onRefreshStaking={refreshVaultState}
-            onTxSubmitted={(txHash, message) => {
-              setTxBanner({ txHash, message });
-            }}
+            onTxSubmitted={handleTxSubmitted}
           />
         )}
 
@@ -346,13 +518,13 @@ export function App() {
           <CreateRecoverClosePanel
             activeVault={activeVault}
             snapshot={snapshot}
+            pendingLock={pendingLock}
+            collateralStatus={collateralStatus}
             blockfrostKey={blockfrostKey}
             cip30Wallet={cip30Wallet}
             cip30Address={cip30Address}
             onVaultCreatedOrRecovered={handleVaultCreatedOrRecovered}
-            onTxSubmitted={(txHash, message) => {
-              setTxBanner({ txHash, message });
-            }}
+            onTxSubmitted={handleTxSubmitted}
           />
         )}
       </main>

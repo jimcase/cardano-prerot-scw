@@ -17,27 +17,38 @@ import {
   createPreprodProvider,
   fetchPreprodTipSlot,
   formatAda,
+  formatWalletError,
+  type CollateralStatus,
   type LiveVaultSnapshot,
 } from "../lib/cardano";
 import {
   decryptSeed,
   isValidMnemonic,
   normalizeMnemonic,
+  type PendingNonceLock,
   type StoredVaultRecord,
 } from "../lib/keystore";
 
 interface SendRotatePanelProps {
   vault: StoredVaultRecord;
   snapshot: LiveVaultSnapshot | null;
+  pendingLock: PendingNonceLock | null;
+  collateralStatus: CollateralStatus | null;
   blockfrostKey: string;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
-  onTxSubmitted: (txHash: string, message: string) => void;
+  onTxSubmitted: (
+    txHash: string,
+    message: string,
+    lockInfo?: { lockedNonce: number; invalidHereafter?: number }
+  ) => void;
 }
 
 export function SendRotatePanel({
   vault,
   snapshot,
+  pendingLock,
+  collateralStatus,
   blockfrostKey,
   cip30Wallet,
   cip30Address,
@@ -84,14 +95,24 @@ export function SendRotatePanel({
 
   const handleSendAndRotate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingLock) {
+      setSendErr(
+        `Nonce #${pendingLock.lockedNonce} is locked awaiting confirmation of tx ${pendingLock.txHash.slice(0, 12)}... Wait for block confirmation before signing again.`
+      );
+      return;
+    }
     if (!unlockedMnemonic) {
       setSendErr("Unlock or enter the Vault's WOTS+ mnemonic first.");
       return;
     }
     if (!cip30Wallet) {
       setSendErr(
-        "Connect a CIP-30 wallet to supply 5 ADA Plutus collateral (zero Vault keys leave your browser)."
+        "Connect a CIP-30 wallet to supply >= 5 tADA Plutus collateral (zero Vault keys leave your browser)."
       );
+      return;
+    }
+    if (collateralStatus && !collateralStatus.ok) {
+      setSendErr(collateralStatus.message);
       return;
     }
     if (!blockfrostKey) {
@@ -154,13 +175,15 @@ export function SendRotatePanel({
         throw new Error("Transaction built but did not return a txHash.");
       }
 
+      const usedNonce = snapshot?.datum.nonce ?? 0;
       onTxSubmitted(
         res.txHash,
-        `Post-Quantum WOTS+ Spend & Rotate (nonce ${(snapshot?.datum.nonce ?? 0)} -> ${(snapshot?.datum.nonce ?? 0) + 1}) submitted`
+        `Post-Quantum WOTS+ Spend & Rotate (nonce ${usedNonce} -> ${usedNonce + 1}) submitted`,
+        { lockedNonce: usedNonce, invalidHereafter }
       );
       setStatusLog(null);
     } catch (err) {
-      setSendErr(err instanceof Error ? err.message : String(err));
+      setSendErr(formatWalletError(err));
       setStatusLog(null);
     } finally {
       setSending(false);
@@ -367,15 +390,25 @@ export function SendRotatePanel({
               </div>
             )}
 
+            {pendingLock && (
+              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                WOTS+ Nonce #{pendingLock.lockedNonce} is locked while pending tx{" "}
+                <span className="font-mono">{pendingLock.txHash.slice(0, 12)}...</span>{" "}
+                awaits block confirmation.
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={sending || !unlockedMnemonic}
+              disabled={sending || !unlockedMnemonic || Boolean(pendingLock)}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-3 text-xs font-semibold text-slate-950 shadow-sm shadow-cyan-500/20 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />
-              {sending
-                ? "Signing WOTS+ & Evaluating Locally..."
-                : "Sign with WOTS+ & Rotate Nonce"}
+              {pendingLock
+                ? `Nonce #${pendingLock.lockedNonce} Locked (Tx Pending)`
+                : sending
+                  ? "Signing WOTS+ & Evaluating Locally..."
+                  : "Sign with WOTS+ & Rotate Nonce"}
             </button>
           </div>
         </form>

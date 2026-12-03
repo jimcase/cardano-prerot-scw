@@ -20,29 +20,42 @@ import {
   fetchPreprodPools,
   fetchPreprodTipSlot,
   formatAda,
+  formatWalletError,
   shortenHash,
+  type CollateralStatus,
   type LiveStakingInfo,
 } from "../lib/cardano";
 import {
   decryptSeed,
   isValidMnemonic,
   normalizeMnemonic,
+  type PendingNonceLock,
   type StoredVaultRecord,
 } from "../lib/keystore";
 
 interface StakingPanelProps {
   vault: StoredVaultRecord;
   stakingInfo: LiveStakingInfo | null;
+  currentNonce: number | null;
+  pendingLock: PendingNonceLock | null;
+  collateralStatus: CollateralStatus | null;
   blockfrostKey: string;
   cip30Wallet: BrowserWallet | null;
   cip30Address: string;
   onRefreshStaking: () => Promise<void>;
-  onTxSubmitted: (txHash: string, message: string) => void;
+  onTxSubmitted: (
+    txHash: string,
+    message: string,
+    lockInfo?: { lockedNonce: number; invalidHereafter?: number }
+  ) => void;
 }
 
 export function StakingPanel({
   vault,
   stakingInfo,
+  currentNonce,
+  pendingLock,
+  collateralStatus,
   blockfrostKey,
   cip30Wallet,
   cip30Address,
@@ -121,12 +134,22 @@ export function StakingPanel({
 
   const handleDelegateStake = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingLock) {
+      setActionErr(
+        `Nonce #${pendingLock.lockedNonce} is locked awaiting confirmation of tx ${pendingLock.txHash.slice(0, 12)}...`
+      );
+      return;
+    }
     if (!unlockedMnemonic) {
       setActionErr("Unlock or load the Vault's WOTS+ seed first.");
       return;
     }
     if (!cip30Wallet) {
-      setActionErr("Connect a CIP-30 wallet for 5 ADA Plutus collateral.");
+      setActionErr("Connect a CIP-30 wallet for >= 5 tADA Plutus collateral.");
+      return;
+    }
+    if (collateralStatus && !collateralStatus.ok) {
+      setActionErr(collateralStatus.message);
       return;
     }
     if (!blockfrostKey) {
@@ -169,27 +192,40 @@ export function StakingPanel({
         submit: true,
       });
 
+      const invalidHereafter = tipSlot + offset;
       const res = await pqWallet.delegateStake(cleanPool, drep, {
-        invalidHereafter: tipSlot + offset,
+        invalidHereafter,
       });
+      const usedNonce = currentNonce ?? 0;
       onTxSubmitted(
         res.txHash!,
-        `Delegated PQ Vault to ${shortenHash(cleanPool, 10, 6)} + Conway DRep`
+        `Delegated PQ Vault to ${shortenHash(cleanPool, 10, 6)} + Conway DRep`,
+        { lockedNonce: usedNonce, invalidHereafter }
       );
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : String(err));
+      setActionErr(formatWalletError(err));
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleClaimRewards = async () => {
+    if (pendingLock) {
+      setActionErr(
+        `Nonce #${pendingLock.lockedNonce} is locked awaiting confirmation of tx ${pendingLock.txHash.slice(0, 12)}...`
+      );
+      return;
+    }
     if (!unlockedMnemonic) {
       setActionErr("Unlock or load the Vault's WOTS+ seed first.");
       return;
     }
     if (!cip30Wallet) {
-      setActionErr("Connect a CIP-30 wallet for 5 ADA Plutus collateral.");
+      setActionErr("Connect a CIP-30 wallet for >= 5 tADA Plutus collateral.");
+      return;
+    }
+    if (collateralStatus && !collateralStatus.ok) {
+      setActionErr(collateralStatus.message);
       return;
     }
     if (!blockfrostKey) {
@@ -226,15 +262,18 @@ export function StakingPanel({
         submit: true,
       });
 
+      const invalidHereafter = tipSlot + offset;
       const res = await pqWallet.claimRewards(dest, {
-        invalidHereafter: tipSlot + offset,
+        invalidHereafter,
       });
+      const usedNonce = currentNonce ?? 0;
       onTxSubmitted(
         res.txHash!,
-        `Claimed ${formatAda(res.claimedLovelace, 4)} tADA staking rewards (${claimMode === "compound" ? "compounded into PQ Vault" : "sent externally"})`
+        `Claimed ${formatAda(res.claimedLovelace, 4)} tADA staking rewards (${claimMode === "compound" ? "compounded into PQ Vault" : "sent externally"})`,
+        { lockedNonce: usedNonce, invalidHereafter }
       );
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : String(err));
+      setActionErr(formatWalletError(err));
     } finally {
       setBusyAction(null);
     }
@@ -509,13 +548,17 @@ export function StakingPanel({
 
           <button
             type="submit"
-            disabled={busyAction !== null || !unlockedMnemonic}
+            disabled={
+              busyAction !== null || !unlockedMnemonic || Boolean(pendingLock)
+            }
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-3 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Landmark className="h-4 w-4" />
-            {busyAction === "delegate"
-              ? "Delegating via WOTS+..."
-              : "Delegate SPO + DRep with WOTS+"}
+            {pendingLock
+              ? `Nonce #${pendingLock.lockedNonce} Locked (Tx Pending)`
+              : busyAction === "delegate"
+                ? "Delegating via WOTS+..."
+                : "Delegate SPO + DRep with WOTS+"}
           </button>
         </form>
 
@@ -580,6 +623,7 @@ export function StakingPanel({
             disabled={
               busyAction !== null ||
               !unlockedMnemonic ||
+              Boolean(pendingLock) ||
               (stakingInfo?.withdrawableRewards ?? 0n) <= 0n
             }
             onClick={() => void handleClaimRewards()}

@@ -18,6 +18,7 @@ import {
   createPreprodProvider,
   depositToVaultWithCip30,
   formatAda,
+  formatWalletError,
   shortenHash,
   type LiveVaultSnapshot,
 } from "../lib/cardano";
@@ -79,7 +80,7 @@ export function VaultDashboard({
       });
       onTxSubmitted(txHash, `Deposited ${adaNum} tADA to PQ Vault`);
     } catch (err) {
-      setDepositErr(err instanceof Error ? err.message : String(err));
+      setDepositErr(formatWalletError(err));
     } finally {
       setDepositing(false);
     }

@@ -193,3 +193,120 @@ export function saveBlockfrostApiKey(key: string): void {
     localStorage.setItem(STORAGE_BLOCKFROST_KEY, trimmed);
   }
 }
+
+export interface PendingNonceLock {
+  nftPolicyId: string;
+  lockedNonce: number;
+  txHash: string;
+  invalidHereafter?: number;
+  submittedAt: string;
+}
+
+const PENDING_LOCK_PREFIX = "pq_vault_pending_lock_v1_";
+
+export function loadPendingLock(nftPolicyId: string): PendingNonceLock | null {
+  try {
+    const raw = localStorage.getItem(
+      `${PENDING_LOCK_PREFIX}${nftPolicyId.toLowerCase()}`
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingNonceLock;
+    if (
+      typeof parsed?.txHash !== "string" ||
+      typeof parsed?.lockedNonce !== "number"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingLock(lock: PendingNonceLock): void {
+  localStorage.setItem(
+    `${PENDING_LOCK_PREFIX}${lock.nftPolicyId.toLowerCase()}`,
+    JSON.stringify(lock)
+  );
+}
+
+export function clearPendingLock(nftPolicyId: string): void {
+  localStorage.removeItem(`${PENDING_LOCK_PREFIX}${nftPolicyId.toLowerCase()}`);
+}
+
+export function parseImportedVaultJson(rawJson: string): StoredVaultRecord {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("Invalid JSON file.");
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Vault backup JSON must be an object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if ("mnemonic" in obj || "seed" in obj || "plaintextSeed" in obj) {
+    throw new Error(
+      "Refusing to import JSON with plaintext mnemonic/seed fields. Only AES-GCM encrypted keystores are supported."
+    );
+  }
+
+  const cfg = obj.config as Record<string, unknown> | undefined;
+  if (
+    !cfg ||
+    typeof cfg !== "object" ||
+    typeof cfg.nftPolicyId !== "string" ||
+    !/^[0-9a-f]{56}$/i.test(cfg.nftPolicyId) ||
+    typeof cfg.walletAddress !== "string" ||
+    typeof cfg.walletScriptHash !== "string" ||
+    typeof cfg.rewardAddress !== "string" ||
+    typeof cfg.walletScriptCbor !== "string"
+  ) {
+    throw new Error(
+      "Invalid Vault config structure (missing nftPolicyId, addresses, or script CBOR)."
+    );
+  }
+
+  let encryptedSeed: EncryptedSeedPayload | undefined;
+  if (obj.encryptedSeed !== undefined) {
+    const enc = obj.encryptedSeed as Record<string, unknown>;
+    if (
+      !enc ||
+      typeof enc !== "object" ||
+      typeof enc.saltB64 !== "string" ||
+      typeof enc.ivB64 !== "string" ||
+      typeof enc.ciphertextB64 !== "string" ||
+      typeof enc.iterations !== "number"
+    ) {
+      throw new Error("Corrupted encryptedSeed payload in imported JSON.");
+    }
+    encryptedSeed = {
+      saltB64: enc.saltB64,
+      ivB64: enc.ivB64,
+      ciphertextB64: enc.ciphertextB64,
+      iterations: enc.iterations,
+    };
+  }
+
+  const policy = cfg.nftPolicyId.toLowerCase();
+  return {
+    id:
+      typeof obj.id === "string" && obj.id !== "demo-preprod-v2"
+        ? obj.id
+        : `vault-${policy.slice(0, 12)}`,
+    label:
+      typeof obj.label === "string" && obj.label.trim()
+        ? obj.label.trim()
+        : `Imported Vault (${policy.slice(0, 8)}...)`,
+    createdAt:
+      typeof obj.createdAt === "string"
+        ? obj.createdAt
+        : new Date().toISOString(),
+    config: {
+      ...(cfg as unknown as StoredVaultRecord["config"]),
+      nftPolicyId: policy,
+    },
+    encryptedSeed,
+    isDemo: false,
+  };
+}

@@ -2,6 +2,7 @@ import {
   BlockfrostProvider,
   BrowserWallet,
   MeshTxBuilder,
+  serializeRewardAddress,
   type Asset,
   type IFetcher,
   type UTxO,
@@ -19,6 +20,9 @@ import type { StoredVaultRecord } from "./keystore";
 export const DEMO_PREPROD_NFT_POLICY =
   "910fdb30ddc0373233281df50279369efe15a56bff1003d6cdc1245c";
 
+const DEMO_LEGACY_SCRIPT_HASH =
+  "6df837fa7bc64b8cc0f2dfd3c59a4d685da1f1033a47ea756defa7f9";
+
 export const DEMO_PREPROD_VAULT_RECORD: StoredVaultRecord = {
   id: "demo-preprod-v2",
   label: "Live Preprod Demo Vault (Read-Only)",
@@ -27,9 +31,14 @@ export const DEMO_PREPROD_VAULT_RECORD: StoredVaultRecord = {
   config: {
     ...derivePqWalletScripts(DEMO_PREPROD_NFT_POLICY, 0),
     // Deployed live Preprod v2 address holding singleton Thread NFT 910fdb30... for read-only inspection
-    walletScriptHash: "6df837fa7bc64b8cc0f2dfd3c59a4d685da1f1033a47ea756defa7f9",
+    walletScriptHash: DEMO_LEGACY_SCRIPT_HASH,
     walletAddress:
       "addr_test1xpklsdl600ryhrxq7t0a83v6f459mg03qvay06n4dhh607tdlqml577xfwxvpukl60ze5ntgtkslzqe6gl482m005lusalxu6m",
+    rewardAddress: serializeRewardAddress(
+      DEMO_LEGACY_SCRIPT_HASH,
+      true,
+      0
+    ) as string,
   },
 };
 
@@ -270,4 +279,86 @@ export async function fetchPreprodPools(apiKey: string): Promise<string[]> {
     throw new Error(`Blockfrost /pools failed: HTTP ${res.status}`);
   }
   return (await res.json()) as string[];
+}
+
+export interface CollateralStatus {
+  ok: boolean;
+  source: "cip30" | "utxo" | "none";
+  lovelace: bigint;
+  message: string;
+}
+
+export async function checkCip30Collateral(
+  wallet: BrowserWallet
+): Promise<CollateralStatus> {
+  try {
+    const explicit = await wallet.getCollateral();
+    if (explicit && explicit.length > 0 && explicit[0]) {
+      const amt = BigInt(
+        explicit[0].output.amount.find((a) => a.unit === "lovelace")?.quantity ??
+          "0"
+      );
+      if (amt >= 5_000_000n) {
+        return {
+          ok: true,
+          source: "cip30",
+          lovelace: amt,
+          message: `CIP-30 collateral ready (${formatAda(amt, 2)} tADA)`,
+        };
+      }
+    }
+  } catch {
+    // Fall back to UTxO scan below
+  }
+
+  try {
+    const utxos = await wallet.getUtxos();
+    const candidate = utxos.find((u) => {
+      const amt = BigInt(
+        u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0"
+      );
+      return amt >= 5_000_000n;
+    });
+    if (candidate) {
+      const amt = BigInt(
+        candidate.output.amount.find((a) => a.unit === "lovelace")?.quantity ??
+          "0"
+      );
+      return {
+        ok: true,
+        source: "utxo",
+        lovelace: amt,
+        message: `Fallback collateral UTxO found (${formatAda(amt, 2)} tADA)`,
+      };
+    }
+  } catch {
+    // No UTxOs readable
+  }
+
+  return {
+    ok: false,
+    source: "none",
+    lovelace: 0n,
+    message:
+      "No >= 5 tADA collateral UTxO found in connected wallet. Set collateral in Lace/Eternl settings or fund >= 5 tADA.",
+  };
+}
+
+export function formatWalletError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (lower.includes("no suitable collateral") || lower.includes("collateral")) {
+    return "Missing >= 5 tADA Plutus collateral UTxO in your connected CIP-30 wallet. Configure collateral in Lace/Eternl or ensure you hold a clean 5+ tADA UTxO.";
+  }
+  if (lower.includes("all inputs are spent") || lower.includes("badinputsutxo")) {
+    return "Selected State/Vault UTxO was already spent or Blockfrost is still indexing the previous block. Wait ~20s for confirmation and click Sync before retrying (never reuse a spent WOTS+ nonce).";
+  }
+  if (lower.includes("user declined") || lower.includes("rejected")) {
+    return "Signature request cancelled in browser wallet.";
+  }
+  if (lower.includes("403") || lower.includes("invalid project token")) {
+    return "Blockfrost API key rejected (HTTP 403). Check your Preprod project ID in Settings.";
+  }
+  return raw;
 }
